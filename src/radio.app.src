@@ -1,0 +1,31 @@
+{application, radio, [
+    {description, "DNAS-compatible ICY radio with /stream?format="},
+    {vsn, "0.1.0"},
+    {registered, [
+        radio_sup,
+        radio_library,
+        radio_playlist,
+        radio_listener
+    ]},
+    {mod, {radio_app, []}},
+    {applications, [
+        kernel,
+        stdlib
+    ]},
+    {env, [
+        {music_dir, "/var/lib/radio/music"},
+        {listen_host, "127.0.0.1"},
+        {listen_port, 8000},
+        {public_scheme, "http"},
+        {public_host, "localhost"},
+        {default_format, mp3},
+        {formats, [mp3, aac, flac, wav]},
+        {bitrate_kbps, 192},
+        {icy_metaint, 16000},
+        {station_name, "Radio"},
+        {scan_interval_ms, 5000}
+    ]},
+    {modules, []},
+    {licenses, ["Apache-2.0"]},
+    {links, []}
+]}.

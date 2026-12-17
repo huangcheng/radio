@@ -1,0 +1,272 @@
+%%%-------------------------------------------------------------------
+%% @doc TCP accept + DNAS-compatible ICY streaming.
+%% Each acceptor becomes the owner of exactly one client connection.
+%% @end
+%%%-------------------------------------------------------------------
+-module(radio_listener).
+
+-behaviour(gen_server).
+
+%% Invoked by the supervisor child spec.
+-ignore_xref([start_link/0]).
+
+-export([start_link/0, port/0]).
+-export([
+    init/1,
+    handle_call/3,
+    handle_cast/2,
+    handle_info/2,
+    terminate/2,
+    code_change/3
+]).
+
+-define(SERVER, ?MODULE).
+-define(HEADER_LIMIT, 65536).
+-define(REQUEST_TIMEOUT, 10000).
+
+-record(state, {
+    listen :: inet:socket(),
+    acceptor :: pid() | undefined,
+    clients = #{} :: map()
+}).
+
+-record(client, {
+    socket :: inet:socket(),
+    format :: radio_config:format(),
+    metaint :: pos_integer() | undefined,
+    offset = 0 :: non_neg_integer(),
+    pending_title :: string() | undefined,
+    joining = <<>> :: binary() | done
+}).
+
+start_link() ->
+    gen_server:start_link({local, ?SERVER}, ?MODULE, [], []).
+
+%% Includes the OS-assigned port when listen_port is 0.
+port() ->
+    gen_server:call(?SERVER, port).
+
+init([]) ->
+    process_flag(trap_exit, true),
+    Ip = radio_config:listen_ip(),
+    Port = radio_config:listen_port(),
+    Family = case tuple_size(Ip) of 8 -> inet6; 4 -> inet end,
+    Opts = [
+        Family,
+        binary,
+        {packet, raw},
+        {active, false},
+        {reuseaddr, true},
+        {ip, Ip},
+        {backlog, 1024},
+        {send_timeout, 5000},
+        {send_timeout_close, true}
+    ],
+    case gen_tcp:listen(Port, Opts) of
+        {ok, Listen} ->
+            {ok, BoundPort} = inet:port(Listen),
+            logger:info("listener: bound ~s:~B, formats ~p",
+                        [inet:ntoa(Ip), BoundPort, radio_config:formats()]),
+            {ok, #state{listen = Listen, acceptor = acceptor(Listen)}};
+        {error, Reason} ->
+            {stop, {listen_failed, Reason}}
+    end.
+
+handle_call(port, _From, #state{listen = Listen} = State) ->
+    {ok, Port} = inet:port(Listen),
+    {reply, Port, State}.
+
+handle_cast(_Msg, State) ->
+    {noreply, State}.
+
+handle_info({accepted, Pid}, #state{acceptor = Pid, listen = Listen, clients = Clients} = State) ->
+    {noreply, State#state{acceptor = acceptor(Listen), clients = Clients#{Pid => true}}};
+handle_info({'EXIT', Pid, closed}, #state{acceptor = Pid} = State) ->
+    {stop, listen_socket_closed, State};
+handle_info({'EXIT', Pid, Reason}, #state{acceptor = Pid} = State) ->
+    logger:warning("listener: accept error ~p; retrying", [Reason]),
+    erlang:send_after(100, self(), accept),
+    {noreply, State#state{acceptor = undefined}};
+handle_info(accept, #state{acceptor = undefined, listen = Listen} = State) ->
+    {noreply, State#state{acceptor = acceptor(Listen)}};
+handle_info({'EXIT', Pid, _}, #state{clients = Clients} = State) ->
+    {noreply, State#state{clients = maps:remove(Pid, Clients)}};
+handle_info(_Info, State) ->
+    {noreply, State}.
+
+terminate(_Reason, #state{listen = Listen, clients = Clients, acceptor = Acc}) ->
+    gen_tcp:close(Listen),
+    is_pid(Acc) andalso exit(Acc, shutdown),
+    maps:foreach(fun(Pid, _) -> exit(Pid, shutdown) end, Clients).
+
+code_change(_OldVsn, State, _Extra) ->
+    {ok, State}.
+
+acceptor(Listen) ->
+    Parent = self(),
+    spawn_link(fun() -> accept(Listen, Parent) end).
+
+accept(Listen, Parent) ->
+    case gen_tcp:accept(Listen) of
+        {ok, Sock} ->
+            %% Never transfer the socket or leave it owned by a shared acceptor.
+            Parent ! {accepted, self()},
+            try serve(Sock) after gen_tcp:close(Sock) end;
+        {error, Reason} ->
+            exit(Reason)
+    end.
+
+serve(Sock) ->
+    Deadline = erlang:monotonic_time(millisecond) + ?REQUEST_TIMEOUT,
+    case recv_request(Sock, <<>>, Deadline) of
+        {ok, Method, Path, WantMeta} when Method =:= 'GET'; Method =:= 'HEAD' ->
+            case radio_config:resolve_format(Path) of
+                {ok, Format} -> serve_format(Sock, Method, Format, WantMeta);
+                {error, Reason} -> send_error(Sock, Method, Reason)
+            end;
+        {ok, Method, _, _} ->
+            send_error(Sock, Method, method_not_allowed);
+        {error, closed} ->
+            ok;
+        {error, Reason} ->
+            send_error(Sock, undefined, Reason)
+    end.
+
+serve_format(Sock, Method, Format, WantMeta) ->
+    try initial_title(Method, Format) of
+        Title ->
+            Headers = radio_icy:response_headers(Format, WantMeta, Title),
+            case gen_tcp:send(Sock, Headers) of
+                ok when Method =:= 'GET' ->
+                    stream(Sock, Format, WantMeta, Title);
+                _ -> ok
+            end
+    catch
+        exit:_ -> send_error(Sock, Method, unavailable)
+    after
+        case Method of
+            'GET' -> radio_hub:unsubscribe(Format);
+            'HEAD' -> ok
+        end
+    end.
+
+initial_title('HEAD', Format) ->
+    radio_hub:title(Format);
+initial_title('GET', Format) ->
+    monitor(process, radio_config:hub_name(Format)),
+    {ok, Title} = radio_hub:subscribe(Format),
+    Title.
+
+stream(Sock, Format, WantMeta, Title) ->
+    %% Detect a disconnect even when the library is empty.
+    case inet:setopts(Sock, [{active, once}]) of
+        ok ->
+            Interval = case WantMeta of
+                true -> radio_config:icy_metaint();
+                false -> undefined
+            end,
+            client_loop(#client{socket = Sock, format = Format, metaint = Interval,
+                                pending_title = Title});
+        {error, _} -> ok
+    end.
+
+client_loop(#client{socket = Sock} = Client) ->
+    receive
+        {radio_audio, Chunk} ->
+            send_audio(Chunk, Client);
+        {radio_title, NewTitle} ->
+            client_loop(Client#client{pending_title = NewTitle});
+        {tcp_closed, Sock} -> ok;
+        {tcp_error, Sock, _} -> ok;
+        {tcp, Sock, _} -> ok;
+        {radio_closed, _} -> ok;
+        {'DOWN', _, process, _, _} -> ok
+    end.
+
+send_audio(Chunk, #client{joining = Tail, format = Format} = Client) when is_binary(Tail) ->
+    %% A stream header is audio from ICY's perspective: account for it in
+    %% the first interval, including when the listener joined mid-track.
+    case radio_audio:stream_start(Format, <<Tail/binary, Chunk/binary>>) of
+        {more, NextTail} -> client_loop(Client#client{joining = NextTail});
+        Start -> send_audio(Start, Client#client{joining = done})
+    end;
+send_audio(Chunk, #client{metaint = undefined} = Client) ->
+    write(Chunk, Client);
+send_audio(Chunk, #client{metaint = Interval, offset = Offset, pending_title = Title} = Client) ->
+    {Framed, Offset1, Pending} = radio_icy:frame(Chunk, Offset, Interval, Title),
+    write(Framed, Client#client{offset = Offset1, pending_title = Pending}).
+
+write(Data, #client{socket = Sock} = Client) ->
+    case gen_tcp:send(Sock, Data) of
+        ok -> client_loop(Client);
+        {error, _} -> ok
+    end.
+
+send_error(Sock, Method, Reason) ->
+    {Status, Body} = error_response(Reason),
+    Allow = case Reason of
+        method_not_allowed -> "Allow: GET, HEAD\r\n";
+        _ -> []
+    end,
+    gen_tcp:send(Sock, [
+        "HTTP/1.0 ", Status, "\r\n", Allow,
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Length: ", integer_to_list(iolist_size(Body)), "\r\n",
+        "Connection: close\r\n\r\n",
+        case Method of 'HEAD' -> []; _ -> Body end
+    ]).
+
+error_response(unsupported_format) ->
+    {"501 Not Implemented", "FFmpeg has no APE encoder. Try FLAC for lossless audio.\n"};
+error_response(unknown_format) ->
+    Names = [atom_to_list(F) || F <- radio_config:formats()],
+    {"400 Bad Request", ["Unknown or disabled format. Use ?format=", lists:join("|", Names), "\n"]};
+error_response(unknown_path) ->
+    {"404 Not Found", "Try /stream\n"};
+error_response(method_not_allowed) ->
+    {"405 Method Not Allowed", "Use GET or HEAD.\n"};
+error_response(request_too_large) ->
+    {"431 Request Header Fields Too Large", "Request headers too large.\n"};
+error_response(timeout) ->
+    {"408 Request Timeout", "Request timed out.\n"};
+error_response(unavailable) ->
+    {"503 Service Unavailable", "Stream temporarily unavailable.\n"};
+error_response(_) ->
+    {"400 Bad Request", "Bad request.\n"}.
+
+recv_request(Sock, Acc, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    case gen_tcp:recv(Sock, 0, Timeout) of
+        {ok, Data} ->
+            Buf = <<Acc/binary, Data/binary>>,
+            case binary:match(Buf, <<"\r\n\r\n">>) of
+                {Pos, 4} when Pos + 4 =< ?HEADER_LIMIT ->
+                    parse_request(binary:part(Buf, 0, Pos + 4));
+                _ when byte_size(Buf) >= ?HEADER_LIMIT ->
+                    {error, request_too_large};
+                nomatch ->
+                    recv_request(Sock, Buf, Deadline)
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+parse_request(HeaderBin) ->
+    case erlang:decode_packet(http_bin, HeaderBin, []) of
+        {ok, {http_request, Method, {abs_path, Path}, {1, Minor}}, Rest} when Minor =< 1 ->
+            parse_headers(Rest, Method, Path, false);
+        _ ->
+            {error, bad_request}
+    end.
+
+parse_headers(Bin, Method, Path, WantMeta) ->
+    case erlang:decode_packet(httph_bin, Bin, []) of
+        {ok, http_eoh, _} ->
+            {ok, Method, Path, WantMeta};
+        {ok, {http_header, _, <<"Icy-Metadata">>, _, Value}, Rest} ->
+            parse_headers(Rest, Method, Path, string:trim(binary_to_list(Value)) =:= "1");
+        {ok, {http_header, _, _, _, _}, Rest} ->
+            parse_headers(Rest, Method, Path, WantMeta);
+        _ ->
+            {error, bad_request}
+    end.

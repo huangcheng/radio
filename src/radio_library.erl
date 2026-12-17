@@ -1,0 +1,107 @@
+%%%-------------------------------------------------------------------
+%% @doc Polls a music directory and keeps a sorted track list.
+%% @end
+%%%-------------------------------------------------------------------
+-module(radio_library).
+
+-behaviour(gen_server).
+
+%% Supervisor and shell entry points.
+-ignore_xref([start_link/0, tracks/0, size/0]).
+
+-export([start_link/0, tracks/0, size/0, publish/0]).
+-export([
+    init/1,
+    handle_call/3,
+    handle_cast/2,
+    handle_info/2,
+    terminate/2,
+    code_change/3
+]).
+
+-define(SERVER, ?MODULE).
+-define(EXTENSIONS, [
+    ".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus",
+    ".wma", ".aiff", ".aif", ".alac", ".mp4"
+]).
+
+-record(state, {
+    dir :: file:filename_all(),
+    tracks = [] :: [file:filename_all()],
+    timer :: reference() | undefined
+}).
+
+start_link() ->
+    gen_server:start_link({local, ?SERVER}, ?MODULE, [], []).
+
+-spec tracks() -> [file:filename_all()].
+tracks() ->
+    gen_server:call(?SERVER, tracks).
+
+-spec size() -> non_neg_integer().
+size() ->
+    gen_server:call(?SERVER, size).
+
+%% Queue a fresh snapshot behind any scan already in progress. No delayed
+%% copy can overwrite a more recent scan when the playlist starts or restarts.
+publish() ->
+    gen_server:cast(?SERVER, publish).
+
+init([]) ->
+    Dir = radio_config:music_dir(),
+    self() ! scan,
+    {ok, #state{dir = Dir}}.
+
+handle_call(tracks, _From, State) ->
+    {reply, State#state.tracks, State};
+handle_call(size, _From, State) ->
+    {reply, length(State#state.tracks), State}.
+
+handle_cast(publish, State) ->
+    radio_playlist:library_updated(State#state.tracks),
+    {noreply, State};
+handle_cast(_Msg, State) ->
+    {noreply, State}.
+
+handle_info(scan, State) ->
+    Tracks = scan_dir(State#state.dir),
+    case State#state.timer =:= undefined orelse Tracks =/= State#state.tracks of
+        true ->
+            logger:info("library: ~B track(s) in ~ts", [length(Tracks), State#state.dir]),
+            radio_playlist:library_updated(Tracks);
+        false ->
+            ok
+    end,
+    cancel_timer(State#state.timer),
+    Timer = erlang:send_after(radio_config:scan_interval_ms(), self(), scan),
+    {noreply, State#state{tracks = Tracks, timer = Timer}};
+handle_info(_Info, State) ->
+    {noreply, State}.
+
+terminate(_Reason, State) ->
+    cancel_timer(State#state.timer),
+    ok.
+
+code_change(_OldVsn, State, _Extra) ->
+    {ok, State}.
+
+cancel_timer(undefined) ->
+    ok;
+cancel_timer(Ref) ->
+    erlang:cancel_timer(Ref),
+    ok.
+
+scan_dir(Dir) ->
+    case filelib:is_dir(Dir) of
+        true ->
+            lists:sort(filelib:fold_files(Dir, ".*", true, fun collect/2, []));
+        false ->
+            []
+    end.
+
+collect(Path, Acc) ->
+    Ext = string:lowercase(filename:extension(Path)),
+    case lists:member(Ext, ?EXTENSIONS) of
+        true -> [filename:absname(Path) | Acc];
+        false -> Acc
+    end.

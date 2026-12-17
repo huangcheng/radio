@@ -1,0 +1,5 @@
+%% Fresh-install baseline. No upgrade from earlier builds of 0.1.0.
+%% scripts/prepare-upgrade.sh generates the patch appup in a staging release.
+{"0.1.0",
+ [],
+ []}.

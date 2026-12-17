@@ -1,0 +1,13 @@
+# Caddy 2: replace the hostname with your public DNS name for automatic HTTPS.
+#   caddy run --config deploy/Caddyfile
+
+radio.example.com {
+	# Forward the query and ICY headers as-is. Leave response encoding disabled.
+	reverse_proxy 127.0.0.1:8000 {
+		flush_interval -1
+		header_up -Accept-Encoding
+		transport http {
+			compression off
+		}
+	}
+}

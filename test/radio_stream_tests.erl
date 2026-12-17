@@ -1,0 +1,232 @@
+%%% Public API and wire-level tests. All sockets and music are test-owned.
+-module(radio_stream_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+-define(INTERVAL, 2048).
+
+station_test_() ->
+    {foreach, fun start/0, fun stop/1, [
+        fun(_) -> {"HTTP negotiation and idle disconnect", fun http/0} end,
+        fun(_) -> {"format isolation and listener shutdown", fun lifecycle/0} end,
+        fun({Dir, _}) -> {"rescan, failed track and skip", {timeout, 10, fun() -> queue(Dir) end}} end,
+        fun({Dir, _}) -> {"natural track endings and queue wrap", fun() -> wrap(Dir) end} end,
+        fun({Dir, _}) -> {"late joins and track change in all formats",
+                          {timeout, 20, fun() -> playback(Dir) end}} end
+    ]}.
+
+start() ->
+    undefined = whereis(radio_sup),
+    Root = os:getenv("TMPDIR", "/tmp"),
+    Dir = filename:join(Root, "radio-eunit-" ++ integer_to_list(erlang:system_time(nanosecond))),
+    ok = file:make_dir(Dir),
+    Old = [{Key, os:getenv(Key)} || Key <- ["RADIO_MUSIC_DIR", "RADIO_LISTEN_PORT"]],
+    true = os:putenv("RADIO_MUSIC_DIR", Dir),
+    true = os:putenv("RADIO_LISTEN_PORT", "0"),
+    try
+        application:load(radio),
+        application:set_env(radio, icy_metaint, ?INTERVAL),
+        application:set_env(radio, scan_interval_ms, 60000),
+        {ok, [radio]} = application:ensure_all_started(radio),
+        [] = radio_library:tracks(),
+        {Dir, Old}
+    catch
+        Class:Reason:Stack ->
+            stop({Dir, Old}),
+            erlang:raise(Class, Reason, Stack)
+    end.
+
+stop({Dir, Old}) ->
+    application:stop(radio),
+    application:unload(radio),
+    lists:foreach(fun
+        ({Key, false}) -> os:unsetenv(Key);
+        ({Key, Value}) -> os:putenv(Key, Value)
+    end, Old),
+    ok = file:del_dir_r(Dir).
+
+http() ->
+    {Head, Headers} = request("HEAD /stream?format=flac", true),
+    ?assertMatch(<<"HTTP/1.0 200 OK\r\nContent-Type: audio/flac", _/binary>>, Headers),
+    ?assertNotEqual(nomatch, binary:match(Headers, <<"icy-metaint: 2048\r\n">>)),
+    URL = "icy-url: http://localhost:" ++ integer_to_list(radio_listener:port()) ++ "\r\n",
+    ?assertNotEqual(nomatch, binary:match(Headers, list_to_binary(URL))),
+    ?assertEqual({error, closed}, gen_tcp:recv(Head, 0, 1000)),
+    ?assertEqual(0, radio_hub:listener_count(flac)),
+    lists:foreach(fun({Line, Code}) ->
+        {Sock, Response} = request(Line, false),
+        ?assertEqual(Code, binary:part(Response, 9, 3)),
+        gen_tcp:close(Sock)
+    end, [{"GET /missing", <<"404">>}, {"POST /stream", <<"405">>},
+          {"GET /stream?format=ape", <<"501">>}, {"GET /stream?format=invalid", <<"400">>}]),
+    {Client, Plain} = request("GET /stream", false),
+    ?assertEqual(nomatch, binary:match(Plain, <<"icy-metaint:">>)),
+    ?assertEqual(1, radio_hub:listener_count(mp3)),
+    gen_tcp:close(Client),
+    await(fun() -> radio_hub:listener_count(mp3) end, 0).
+
+lifecycle() ->
+    {MP3, _} = request("GET /stream", false),
+    {AAC, _} = request("GET /stream.aac", false),
+    ok = supervisor:terminate_child(radio_sup, {radio_hub, mp3}),
+    ?assertEqual({error, closed}, gen_tcp:recv(MP3, 0, 1000)),
+    {Offline, Headers} = request("GET /stream", false),
+    ?assertMatch(<<"HTTP/1.0 503", _/binary>>, Headers),
+    gen_tcp:close(Offline),
+    {ok, _} = supervisor:restart_child(radio_sup, {radio_hub, mp3}),
+    ?assertEqual(1, radio_hub:listener_count(aac)),
+    ok = supervisor:terminate_child(radio_sup, radio_listener),
+    ?assertEqual({error, closed}, gen_tcp:recv(AAC, 0, 1000)),
+    await(fun() -> radio_hub:listener_count(aac) end, 0).
+
+queue(Dir) ->
+    Bad = filename:join(Dir, "bad.mp3"),
+    ok = file:write_file(Bad, <<"not audio">>),
+    scan(),
+    await(fun radio_playlist:now_playing/0, idle),
+    ?assertEqual("Radio", radio_hub:title(wav)),
+    ok = file:delete(Bad),
+    B = tone(Dir, "B", 440),
+    D = tone(Dir, "D", 660),
+    scan(),
+    await(fun() -> radio_hub:title(wav) end, "B"),
+    ?assertEqual([D], radio_playlist:queue()),
+    A = tone(Dir, "A", 880),
+    scan(),
+    await(fun radio_playlist:queue/0, [D, A]),
+    ok = file:delete(B),
+    ok = file:delete(D),
+    scan(),
+    await(fun radio_playlist:queue/0, [A]),
+    ?assertEqual({ok, B, "B"}, radio_playlist:now_playing()),
+    radio_playlist:skip(),
+    await(fun() -> radio_hub:title(wav) end, "A"),
+    ok = file:delete(A),
+    scan(),
+    radio_playlist:skip(),
+    await(fun radio_playlist:now_playing/0, idle),
+    await(fun() -> radio_hub:title(wav) end, "Radio").
+
+wrap(Dir) ->
+    {Sock, _} = request("GET /stream.wav", true),
+    %% Deliberately end between 50 ms decoder ticks. No lost tail, second
+    %% RIFF header, or old audio may shift the next title to a later block.
+    tone(Dir, "A", 440, "0.31"),
+    tone(Dir, "B", 880, "0.31"),
+    scan(),
+    Bytes = 13671 * 4,
+    B = (44 + Bytes) div ?INTERVAL + 1,
+    A = (44 + 2 * Bytes) div ?INTERVAL + 1,
+    {Audio, Metadata} = lists:unzip([block(Sock) || _ <- lists:seq(1, A + 1)]),
+    gen_tcp:close(Sock),
+    ?assertEqual([{0, 4}], binary:matches(iolist_to_binary(Audio), <<"RIFF">>)),
+    ?assertEqual([{1, <<"StreamTitle='A';">>}, {B, <<"StreamTitle='B';">>},
+                  {A, <<"StreamTitle='A';">>}],
+                 [{N, M} || {N, M} <- lists:enumerate(Metadata), M =/= <<>>]).
+
+playback(Dir) ->
+    tone(Dir, "01 - 雪", 440),
+    tone(Dir, "02 - Sun", 880),
+    scan(),
+    %% Join well after the initial encoder output, then change tracks while
+    %% every client is connected. A raw WAV reader gives us a sample clock.
+    read_wav(88200),
+    Clients = [{F, request("GET /stream?format=" ++ atom_to_list(F), true)}
+               || F <- [wav, mp3, aac, flac]],
+    read_wav(60000),
+    radio_playlist:skip(),
+    lists:foreach(fun({F, {Sock, Headers}}) ->
+        ?assertNotEqual(nomatch, binary:match(Headers, <<"icy-name: 01 - 雪\r\n"/utf8>>)),
+        Blocks = case F of wav -> 130; flac -> 16; _ -> 20 end,
+        {Audio, Metadata} = lists:unzip([block(Sock) || _ <- lists:seq(1, Blocks)]),
+        gen_tcp:close(Sock),
+        Titles = [binary:replace(M, <<0>>, <<>>, [global]) || M <- Metadata, M =/= <<>>],
+        ?assertEqual([<<"StreamTitle='01 - 雪';"/utf8>>, <<"StreamTitle='02 - Sun';">>], Titles),
+        verify_audio(Dir, F, iolist_to_binary(Audio))
+    end, Clients).
+
+read_wav(Bytes) ->
+    {Sock, _} = request("GET /stream.wav", false),
+    ?assertMatch({ok, <<"RIFF", _/binary>>}, gen_tcp:recv(Sock, Bytes, 3000)),
+    gen_tcp:close(Sock).
+
+block(Sock) ->
+    {ok, Audio} = gen_tcp:recv(Sock, ?INTERVAL, 4000),
+    {ok, <<Length>>} = gen_tcp:recv(Sock, 1, 1000),
+    case Length of
+        0 -> {Audio, <<>>};
+        _ ->
+            {ok, Meta} = gen_tcp:recv(Sock, Length * 16, 1000),
+            {Audio, Meta}
+    end.
+
+verify_audio(Dir, Format, Audio) ->
+    %% Decode through the transition, stopping before the final partial packet.
+    Path = filename:join(Dir, "capture.bin"),
+    Capture = case Format of
+        %% End the recorded live WAV on a complete demuxer packet, after RIFF.
+        wav -> binary:part(Audio, 0, 44 + 128 * ?INTERVAL);
+        _ -> Audio
+    end,
+    ok = file:write_file(Path, Capture),
+    PCM = ffmpeg(["-xerror", "-i", Path, "-t", "1", "-ac", "1", "-ar", "8000",
+                  "-f", "s16le", "pipe:1"]),
+    %% Verify both tones actually reached the decoder, independently of ICY.
+    First = crossings(binary:part(PCM, 800, 1600)),
+    Last = crossings(binary:part(PCM, 12800, 1600)),
+    ?assertEqual({Format, true, true}, {Format, abs(First - 44) < 5, abs(Last - 88) < 5}).
+
+crossings(PCM) ->
+    Samples = [S || <<S:16/little-signed>> <= PCM],
+    length([ok || {A, B} <- lists:zip(lists:droplast(Samples), tl(Samples)), A < 0, B >= 0]).
+
+tone(Dir, Title, Hz) ->
+    tone(Dir, Title, Hz, "5").
+
+tone(Dir, Title, Hz, Duration) ->
+    Path = filename:join(Dir, Title ++ ".wav"),
+    Source = "sine=frequency=" ++ integer_to_list(Hz) ++ ":duration=" ++ Duration,
+    ffmpeg(["-f", "lavfi", "-i", Source, Path]),
+    Path.
+
+ffmpeg(Args) ->
+    Port = open_port({spawn_executable, os:find_executable("ffmpeg")},
+                     [{args, ["-nostdin", "-v", "error" | Args]}, binary, exit_status]),
+    try output(Port, []) after radio_audio:close(Port) end.
+
+output(Port, Acc) ->
+    receive
+        {Port, {data, Data}} -> output(Port, [Data | Acc]);
+        {Port, {exit_status, 0}} -> iolist_to_binary(lists:reverse(Acc));
+        {Port, {exit_status, Status}} -> error({ffmpeg_exit, Status})
+    after 5000 -> error(ffmpeg_timeout)
+    end.
+
+request(Line, Metadata) ->
+    {ok, Sock} = gen_tcp:connect({127,0,0,1}, radio_listener:port(),
+                                 [binary, {packet, line}, {active, false}], 1000),
+    ok = gen_tcp:send(Sock, [Line, " HTTP/1.1\r\nHost: localhost\r\n"]),
+    Meta = case Metadata of true -> "iCy-MetaData: 1\r\n"; false -> [] end,
+    ok = gen_tcp:send(Sock, [Meta, "\r\n"]),
+    headers(Sock, <<>>).
+
+headers(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 2000) of
+        {ok, <<"\r\n">>} ->
+            ok = inet:setopts(Sock, [{packet, raw}]),
+            {Sock, Acc};
+        {ok, Line} -> headers(Sock, <<Acc/binary, Line/binary>>)
+    end.
+
+scan() ->
+    radio_library ! scan,
+    radio_library:tracks().
+
+await(F, Expected) -> await(F, Expected, 100).
+
+await(F, Expected, 0) -> ?assertEqual(Expected, F());
+await(F, Expected, Left) ->
+    case F() of
+        Expected -> ok;
+        _ -> receive after 20 -> await(F, Expected, Left - 1) end
+    end.
