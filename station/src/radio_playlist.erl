@@ -121,7 +121,7 @@ maybe_start(#state{library = []} = State) ->
 maybe_start(#state{queue = [], library = Library} = State) ->
     maybe_start(State#state{queue = Library});
 maybe_start(#state{queue = [Path | Rest]} = State) ->
-    Title = filename:rootname(filename:basename(Path)),
+    Title = radio_meta:display_title(Path),
     Decoder = radio_decoder:start_link(Path, Title),
     logger:info("playlist: playing ~ts (queue_len=~B)", [Title, length(Rest)]),
     State#state{queue = Rest, current = Path, current_title = Title, decoder = Decoder}.

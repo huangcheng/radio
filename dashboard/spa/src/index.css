@@ -1,0 +1,312 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+/* Stock shadcn buttons size their svgs via [&_svg:not([class*='size-'])]:size-4;
+   this global constraint is no longer needed with Arc gone. Custom density
+   sizes (xs/icon-xs) live on the button component itself. */
+
+:root {
+  color-scheme: light;
+  --radius: 0.75rem;
+  --background: oklch(0.975 0.004 220);
+  --foreground: oklch(0.235 0.025 265);
+  --card: oklch(0.997 0.002 220);
+  --card-foreground: oklch(0.235 0.025 265);
+  --popover: oklch(0.997 0.002 220);
+  --popover-foreground: oklch(0.235 0.025 265);
+  --primary: oklch(0.89 0.18 120);
+  --primary-foreground: oklch(0.22 0.035 265);
+  --link: oklch(0.45 0.13 120);
+  --control-border: oklch(0.45 0.13 120);
+  --secondary: oklch(0.925 0.012 265);
+  --secondary-foreground: oklch(0.35 0.025 265);
+  --muted: oklch(0.945 0.006 220);
+  --muted-foreground: oklch(0.43 0.02 265);
+  --accent: oklch(0.91 0.035 265);
+  --accent-foreground: oklch(0.30 0.04 265);
+  /* Darkened from oklch(0.577 0.245) so the ONE destructive color clears AA on
+     every surface it appears on: solid button label (5.61:1), plain danger
+     text (5.49:1), the Badge "danger" /10 tint (4.91:1) and the highest tint
+     actually in use, the /15 entitlement chip (4.51:1). The old value left
+     11-12px tinted text at 3.94:1. */
+  --destructive: oklch(0.53 0.20 27.325);
+  --destructive-foreground: oklch(0.985 0.004 258);
+  --success: oklch(0.48 0.115 168);
+  --warning: oklch(0.46 0.13 70);
+  --border: oklch(0.865 0.015 265);
+  /* Input borders are a WCAG 1.4.11 boundary, not decoration: a form field
+     has to be findable without relying on its shadow, so this is deliberately
+     darker than --border (3.3:1 against --card vs 1.4:1 for card edges). */
+  --input: oklch(0.64 0.012 258);
+  --ring: oklch(0.58 0.13 120);
+  --chart-1: oklch(0.58 0.14 120);
+  --chart-2: oklch(0.50 0.08 265);
+  --chart-3: oklch(0.60 0.13 70);
+  --chart-4: oklch(0.55 0.12 310);
+  --chart-5: oklch(0.58 0.16 25);
+  /* The authenticator QR needs a white quiet zone in BOTH themes to stay
+     scannable, and its placeholder spinner has to read against that white —
+     so these are deliberately theme-invariant: declared once here and NOT
+     overridden in .dark (custom properties inherit, so the absence of a
+     dark copy is what keeps the quiet zone white at night). */
+  --qr-bg: oklch(1 0 0);
+  --qr-ink: oklch(0.60 0.01 258);
+  /* Light theme has no field fill (transparent inputs); declared so the
+     token always resolves even if a future call site forgets dark:. */
+  --field-fill: transparent;
+  --field-fill-hover: transparent;
+  --sidebar: oklch(0.205 0.025 265);
+  --sidebar-foreground: oklch(0.94 0.01 265);
+  --sidebar-primary: oklch(0.89 0.18 120);
+  --sidebar-primary-foreground: oklch(0.22 0.035 265);
+  --sidebar-accent: oklch(0.28 0.035 265);
+  --sidebar-accent-foreground: oklch(0.98 0.01 120);
+  --sidebar-border: oklch(0.34 0.025 265);
+  --sidebar-ring: oklch(0.75 0.15 120);
+  --sidebar-warning: oklch(0.79 0.12 80);
+  --sidebar-success: oklch(0.72 0.12 168);
+}
+
+.dark {
+  color-scheme: dark;
+  --background: oklch(0.155 0.015 265);
+  --foreground: oklch(0.94 0.01 265);
+  --card: oklch(0.205 0.02 265);
+  --card-foreground: oklch(0.94 0.01 265);
+  --popover: oklch(0.215 0.02 265);
+  --popover-foreground: oklch(0.94 0.01 265);
+  --primary: oklch(0.82 0.17 120);
+  --primary-foreground: oklch(0.18 0.025 265);
+  --link: oklch(0.82 0.17 120);
+  --control-border: oklch(0.94 0.01 265);
+  --secondary: oklch(0.265 0.02 265);
+  --secondary-foreground: oklch(0.90 0.01 265);
+  --muted: oklch(0.255 0.018 265);
+  --muted-foreground: oklch(0.74 0.015 265);
+  --accent: oklch(0.285 0.025 265);
+  --accent-foreground: oklch(0.92 0.01 120);
+  --destructive: oklch(0.70 0.18 24);
+  /* Dark destructive is a LIGHT red, so its button label is near-black — the
+     same pairing shadcn uses for dark --primary. Hardcoded white text only
+     reached 2.90:1 here (below even the 3:1 floor) and forced button.tsx and
+     badge.tsx into a dark:bg-destructive/60 wash to compensate. */
+  --destructive-foreground: oklch(0.18 0.02 258);
+  --success: oklch(0.72 0.12 168);
+  --warning: oklch(0.79 0.12 80);
+  --border: oklch(1 0.005 258 / 12%);
+  /* Same 1.4.11 reasoning as the light theme: this is the input's border
+     color, raised to ~3.2:1 against --card. Historically the primitives also
+     derived the dark field FILL from this token (bg-input/30 over the old
+     14% alpha); that coupling is gone — the fill now lives in --field-fill,
+     whose values were chosen to match the old effective wash. */
+  --input: oklch(1 0.005 258 / 35%);
+  /* Dark field FILL, decoupled from --input (a border-only token at full
+     alpha). Values equal the old effective washes (35% x 12% = 4.2%,
+     35% x 20% = 7%), so raising --input for border contrast can no longer
+     brighten every dark field. */
+  --field-fill: oklch(1 0.005 258 / 4.2%);
+  --field-fill-hover: oklch(1 0.005 258 / 7%);
+  --ring: oklch(0.75 0.15 120);
+  --chart-1: oklch(0.78 0.15 120);
+  --chart-2: oklch(0.70 0.08 265);
+  --chart-3: oklch(0.77 0.16 70);
+  --chart-4: oklch(0.72 0.12 310);
+  --chart-5: oklch(0.68 0.16 25);
+  --sidebar: oklch(0.175 0.025 265);
+  --sidebar-foreground: oklch(0.94 0.01 265);
+  --sidebar-primary: oklch(0.82 0.17 120);
+  --sidebar-primary-foreground: oklch(0.18 0.025 265);
+  --sidebar-accent: oklch(0.26 0.03 265);
+  --sidebar-accent-foreground: oklch(0.96 0.01 120);
+  --sidebar-border: oklch(0.34 0.025 265);
+  --sidebar-ring: oklch(0.75 0.15 120);
+  --sidebar-warning: oklch(0.79 0.12 80);
+  --sidebar-success: oklch(0.72 0.12 168);
+}
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-link: var(--link);
+  --color-control-border: var(--control-border);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-field-fill: var(--field-fill);
+  --color-field-fill-hover: var(--field-fill-hover);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-qr-bg: var(--qr-bg);
+  --color-qr-ink: var(--qr-ink);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-warning: var(--sidebar-warning);
+  --color-sidebar-success: var(--sidebar-success);
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  * {
+    /* outline-ring at FULL opacity, not the stock /50. The shadcn primitives
+       opt out of the UA outline (outline-none) and draw their own 3:1
+       focus-visible border-ring, so they are unaffected. Everything that does
+       NOT opt out — raw <button>s in dense table cells, link badges, the skip
+       link — falls back to this outline, and ring/50 measured only 1.78:1
+       against the light card, below WCAG 1.4.11's 3:1 floor. */
+    @apply border-border outline-ring;
+    /* One scrollbar language everywhere: thin, rounded, tinted from the
+       palette. Without this, Windows renders classic scrollbars (wide gray
+       tracks + arrow buttons) in every table and the main pane. */
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklch, var(--muted-foreground) 32%, transparent)
+      transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    border-radius: 9999px;
+    background: color-mix(in oklch, var(--muted-foreground) 30%, transparent);
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in oklch, var(--muted-foreground) 48%, transparent);
+  }
+  *::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+  /* Native number spinners render as a foreign tiny stepper in dark theme;
+     the inputs stay keyboard/scroll adjustable. */
+  input[type="number"]::-webkit-outer-spin-button,
+  input[type="number"]::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type="number"] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    @apply bg-background text-foreground font-sans;
+  }
+  a,
+  button {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: color-mix(in oklch, var(--primary) 45%, transparent);
+  }
+  h1,
+  h2,
+  h3,
+  h4 {
+    text-wrap: balance;
+  }
+  p {
+    text-wrap: pretty;
+  }
+  ::selection {
+    background: color-mix(in oklch, var(--primary) 65%, transparent);
+    color: var(--primary-foreground);
+  }
+}
+
+/* Listen: quiet instrument wash — one primary bloom, not a rainbow field. */
+.listen-atmosphere {
+  background:
+    radial-gradient(
+      70% 55% at 70% 85%,
+      color-mix(in oklch, var(--primary) 12%, transparent),
+      transparent 70%
+    ),
+    var(--background);
+}
+
+.dark .listen-atmosphere {
+  background:
+    radial-gradient(
+      65% 50% at 72% 88%,
+      color-mix(in oklch, var(--primary) 10%, transparent),
+      transparent 68%
+    ),
+    var(--background);
+}
+
+/* Soften only non-listen chrome when the OS asks for reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  body:not(:has(.listen-stage)) *,
+  body:not(:has(.listen-stage)) *::before,
+  body:not(:has(.listen-stage)) *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@layer utilities {
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklch, currentColor 22%, transparent) transparent;
+  }
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    border-radius: 8px;
+    background: color-mix(in oklch, currentColor 18%, transparent);
+  }
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+/* NumberFlow: the suffix (e.g. " ms") sits quieter than the digits. */
+number-flow-react::part(suffix) {
+  margin-left: 0.0625em;
+  font-size: 0.6em;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}

@@ -120,9 +120,16 @@ serve(Sock) ->
     Deadline = erlang:monotonic_time(millisecond) + ?REQUEST_TIMEOUT,
     case recv_request(Sock, <<>>, Deadline) of
         {ok, Method, Path, WantMeta} when Method =:= 'GET'; Method =:= 'HEAD' ->
-            case radio_config:resolve_format(Path) of
-                {ok, Format} -> serve_format(Sock, Method, Format, WantMeta);
-                {error, Reason} -> send_error(Sock, Method, Reason)
+            case json_route(Path) of
+                status ->
+                    serve_json(Sock, Method, status_body());
+                config ->
+                    serve_json(Sock, Method, config_body());
+                false ->
+                    case radio_config:resolve_format(Path) of
+                        {ok, Format} -> serve_format(Sock, Method, Format, WantMeta);
+                        {error, Reason} -> send_error(Sock, Method, Reason)
+                    end
             end;
         {ok, Method, _, _} ->
             send_error(Sock, Method, method_not_allowed);
@@ -131,6 +138,91 @@ serve(Sock) ->
         {error, Reason} ->
             send_error(Sock, undefined, Reason)
     end.
+
+json_route(Path0) ->
+    {Path, _} = split_path_query(Path0),
+    case Path of
+        <<"/status">> -> status;
+        <<"/config">> -> config;
+        _ -> false
+    end.
+
+split_path_query(Path) ->
+    case binary:split(Path, <<"?">>) of
+        [P, Q] -> {P, Q};
+        [P] -> {P, <<>>}
+    end.
+
+serve_json(Sock, Method, Body) ->
+    Headers = [
+        "HTTP/1.0 200 OK\r\n",
+        "Content-Type: application/json; charset=utf-8\r\n",
+        "Cache-Control: no-cache\r\n",
+        "Content-Length: ", integer_to_list(iolist_size(Body)), "\r\n",
+        "Connection: close\r\n\r\n"
+    ],
+    gen_tcp:send(Sock, [Headers, case Method of 'HEAD' -> []; _ -> Body end]).
+
+config_body() ->
+    Formats = [atom_to_binary(F) || F <- radio_config:formats()],
+    json:encode(#{
+        <<"music_dir">> => unicode:characters_to_binary(radio_config:music_dir()),
+        <<"formats">> => Formats,
+        <<"default_format">> => atom_to_binary(radio_config:default_format()),
+        <<"bitrate_kbps">> => radio_config:bitrate_kbps(),
+        <<"scan_interval_ms">> => radio_config:scan_interval_ms(),
+        <<"stream_url">> => unicode:characters_to_binary(radio_config:stream_url()),
+        <<"station_name">> => unicode:characters_to_binary(radio_config:station_name())
+    }).
+
+status_body() ->
+    Library = radio_library:tracks(),
+    {Now, CurrentPath} = case radio_playlist:now_playing() of
+        {ok, Path, Title} -> {track_object(Path, Title), Path};
+        idle -> {null, undefined}
+    end,
+    Upcoming = radio_playlist:queue(),
+    Queue = [track_object(Path, filename_title(Path)) || Path <- Upcoming],
+    Playlist = [track_object(Path, filename_title(Path)) || Path <- Library],
+    CurrentIndex = case CurrentPath of
+        undefined -> null;
+        _ -> index_of(CurrentPath, Library)
+    end,
+    Listeners = maps:from_list([
+        begin
+            Count = try radio_hub:listener_count(F) catch exit:_ -> 0 end,
+            {atom_to_binary(F), Count}
+        end
+     || F <- radio_config:formats()
+    ]),
+    json:encode(#{
+        <<"station">> => unicode:characters_to_binary(radio_config:station_name()),
+        <<"stream_url">> => unicode:characters_to_binary(radio_config:stream_url()),
+        <<"now_playing">> => Now,
+        <<"current_index">> => CurrentIndex,
+        <<"playlist">> => Playlist,
+        <<"queue">> => Queue,
+        <<"listeners">> => Listeners
+    }).
+
+filename_title(Path) ->
+    filename:rootname(filename:basename(Path)).
+
+index_of(Path, Library) ->
+    index_of(Path, Library, 0).
+
+index_of(_Path, [], _) ->
+    null;
+index_of(Path, [Path | _], Index) ->
+    Index;
+index_of(Path, [_ | Rest], Index) ->
+    index_of(Path, Rest, Index + 1).
+
+track_object(Path, Title) ->
+    #{
+        <<"file">> => unicode:characters_to_binary(filename:basename(Path)),
+        <<"title">> => unicode:characters_to_binary(Title)
+    }.
 
 serve_format(Sock, Method, Format, WantMeta) ->
     try initial_title(Method, Format) of
@@ -222,7 +314,7 @@ error_response(unknown_format) ->
     Names = [atom_to_list(F) || F <- radio_config:formats()],
     {"400 Bad Request", ["Unknown or disabled format. Use ?format=", lists:join("|", Names), "\n"]};
 error_response(unknown_path) ->
-    {"404 Not Found", "Try /stream\n"};
+    {"404 Not Found", "Try /stream, /status, or /config\n"};
 error_response(method_not_allowed) ->
     {"405 Method Not Allowed", "Use GET or HEAD.\n"};
 error_response(request_too_large) ->

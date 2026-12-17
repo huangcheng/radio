@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%% @doc Application config: library path, DNAS-compatible /stream?format=.
+%% @doc Application config: library path, DNAS-compatible /?format=.
 %% @end
 %%%-------------------------------------------------------------------
 -module(radio_config).

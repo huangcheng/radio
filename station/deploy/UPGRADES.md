@@ -5,6 +5,7 @@ process state and supervision. Stop the old station before starting the new one.
 Use a new directory outside `_build`; never extract over an installation.
 
 ```bash
+# From station/
 ./scripts/build-release.sh
 export RELEASE_ROOT="$HOME/radio-local"
 mkdir "$RELEASE_ROOT" && tar -xzf _build/releases/radio-0.1.0.tar.gz -C "$RELEASE_ROOT"

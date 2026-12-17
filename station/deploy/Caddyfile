@@ -1,0 +1,20 @@
+# Caddy 2: replace the hostname with your public DNS name for automatic HTTPS.
+#   caddy run --config station/deploy/Caddyfile
+#
+# Edge ACL: only /stream* reaches the station. Everything else (SPA, /status,
+# /healthz, /config, login) goes to the dashboard BFF on :8091.
+
+radio.example.com {
+	handle /stream* {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+			header_up -Accept-Encoding
+			transport http {
+				compression off
+			}
+		}
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8091
+	}
+}

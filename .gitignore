@@ -19,6 +19,20 @@ logs
 rebar3.crashdump
 *~
 
+# Dashboard / SPA
+dashboard/.venv/
+dashboard/**/__pycache__/
+dashboard/.pytest_cache/
+dashboard/.ruff_cache/
+dashboard/.env
+dashboard/spa/node_modules/
+dashboard/spa/dist/
+.venv/
+__pycache__/
+.pytest_cache/
+node_modules/
+dist/
+
 # Never commit audio libraries into this repo
 music/
 *.mp3
@@ -34,3 +48,13 @@ music/
 *.alac
 *.mp4
 .DS_Store
+
+# Local agent / IDE scratch
+.agents/
+.claude/
+.zcode/
+skills-lock.json
+listen-*.png
+egg-info
+dashboard/radio_dashboard.egg-info/
+dashboard/spa/.ui-*.png

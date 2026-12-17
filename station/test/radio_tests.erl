@@ -60,6 +60,34 @@ icy_headers_test() ->
     ?assertMatch({_, _}, binary:match(Lossy, <<"icy-metaint: ">>)),
     ?assertMatch(<<_, "StreamTitle='A B C';", _/binary>>, radio_icy:meta_block("A'B\nC")).
 
+display_title_test() ->
+    Root = os:getenv("TMPDIR", "/tmp"),
+    Dir = filename:join(Root, "radio-meta-" ++ integer_to_list(erlang:system_time(nanosecond))),
+    ok = file:make_dir(Dir),
+    try
+        Tagged = filename:join(Dir, "ignored-name.flac"),
+        Plain = filename:join(Dir, "Solo Artist - Track Name.flac"),
+        ok = write_flac(Tagged, ["-metadata", "artist=网元圣唐", "-metadata", "title=千秋"]),
+        ok = write_flac(Plain, []),
+        ?assertEqual("网元圣唐 - 千秋", radio_meta:display_title(Tagged)),
+        ?assertEqual("Solo Artist - Track Name", radio_meta:display_title(Plain))
+    after
+        ok = file:del_dir_r(Dir)
+    end.
+
+write_flac(Path, Meta) ->
+    Args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+            "-i", "sine=frequency=440:duration=0.2", "-c:a", "flac"] ++ Meta ++ [Path],
+    case os:find_executable("ffmpeg") of
+        false -> error(ffmpeg_not_found);
+        Exec ->
+            Port = open_port({spawn_executable, Exec}, [{args, Args}, exit_status]),
+            receive {Port, {exit_status, 0}} -> ok;
+                    {Port, {exit_status, Status}} -> error({ffmpeg_exit, Status})
+            after 10000 -> error(ffmpeg_timeout)
+            end
+    end.
+
 frame_alignment_test() ->
     {more, Tail} = radio_audio:stream_start(flac, <<"partial", 16#ff, 16#f8>>),
     ?assertMatch(<<"fLaC", 16#80, 34:24, _:34/binary, 16#ff, 16#f8, 16#c9, 1>>,

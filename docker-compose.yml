@@ -1,0 +1,53 @@
+# Local / OSS example stack. Replace radio.example.com in Caddy; do not put
+# operator hostnames in this repo. Station :8000 and Postgres stay unpublished.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: radio
+      POSTGRES_PASSWORD: radio
+      POSTGRES_DB: radio
+    volumes:
+      - radio-pg:/var/lib/postgresql/data
+    networks: [radio]
+    restart: unless-stopped
+
+  station:
+    build:
+      context: ./station
+      dockerfile: Dockerfile
+    environment:
+      RADIO_MUSIC_DIR: /var/lib/radio/music
+      RADIO_LISTEN_PORT: "8000"
+      ERL_EPMD_ADDRESS: 127.0.0.1
+    volumes:
+      - radio-music:/var/lib/radio/music:ro
+    networks: [radio]
+    restart: unless-stopped
+    # No host ports — only dashboard/Caddy reach the station.
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    environment:
+      RADIO_STATION_URL: http://station:8000
+      DATABASE_URL: postgresql://radio:radio@postgres:5432/radio
+      RADIO_SESSION_SECRET: change-me-in-production
+      RADIO_ADMIN_USER: admin
+      RADIO_ADMIN_PASSWORD: change-me
+      RADIO_COOKIE_SECURE: "false"
+    depends_on:
+      - postgres
+      - station
+    networks: [radio]
+    ports:
+      - "8091:8091"
+    restart: unless-stopped
+
+networks:
+  radio:
+
+volumes:
+  radio-pg:
+  radio-music:

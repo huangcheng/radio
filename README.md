@@ -1,27 +1,55 @@
 # radio
 
-An Erlang/OTP internet radio station. One playlist feeds live MP3, AAC, FLAC and WAV streams on a single DNAS-compatible HTTP/ICY endpoint.
+Monorepo for an Erlang/OTP internet radio station and a Python/React dashboard.
 
-The listen protocol is HTTP/ICY. Ultravox, YP directory publishing and HLS are outside the project's scope.
+- **`station/`** — DNAS-compatible HTTP/ICY streams (MP3, AAC, FLAC, WAV)
+- **`dashboard/`** — FastAPI BFF + React listening UI (TanStack Router), Postgres auth
 
-## Quick start
+Ultravox, YP directory publishing, and HLS are out of scope. Examples use
+`radio.example.com` only — do not commit operator hostnames.
 
-Install Erlang/OTP 26+, `rebar3` and `ffmpeg` (including `libmp3lame` for MP3). Keep the audio library outside the project.
+## Layout
+
+```
+radio/
+  station/       OTP ICY station
+  dashboard/     FastAPI + spa/
+  docker-compose.yml
+```
+
+## Quick start (station)
+
+Install Erlang/OTP 27+, `rebar3`, and `ffmpeg` (with `libmp3lame` for MP3). Keep
+the audio library outside the repo.
 
 ```bash
+cd station
 export RADIO_MUSIC_DIR=/absolute/path/to/your/library
 rebar3 shell
 ```
 
-Open `http://127.0.0.1:8000/stream` in a player such as VLC. An empty library leaves listeners connected until the first playable file arrives.
-
-To inspect the response without opening an endless audio stream:
+Open `http://127.0.0.1:8000/stream` in a player. Empty libraries leave listeners
+connected until the first playable file arrives.
 
 ```bash
 curl -sSI -H 'Icy-MetaData: 1' 'http://127.0.0.1:8000/stream?format=aac'
+curl -sS 'http://127.0.0.1:8000/status'
+curl -sS 'http://127.0.0.1:8000/config'
 ```
 
-## Stream URL
+## Public vs private paths
+
+With Caddy (see [`station/deploy/Caddyfile`](station/deploy/Caddyfile)):
+
+| Path | Owner |
+|------|--------|
+| `/stream*` | Station (public audio) |
+| `/`, SPA, `/status`, `/healthz`, `/config`, `/api/*` | Dashboard BFF |
+
+Station `:8000/status` and `:8000/config` stay on the private network. The BFF
+proxies them; public `/config` omits `music_dir`.
+
+## Stream URL (station)
 
 | URL | Format |
 |-----|--------|
@@ -30,61 +58,50 @@ curl -sSI -H 'Icy-MetaData: 1' 'http://127.0.0.1:8000/stream?format=aac'
 | `/stream?format=aac` | AAC (ADTS) |
 | `/stream?format=flac` | FLAC of the station PCM |
 | `/stream?format=wav` | Uncompressed WAV PCM |
+| `/status` | JSON now-playing / playlist / listeners |
+| `/config` | JSON station settings (`music_dir`, formats, bitrate, …) |
 
-Legacy aliases still work: `/stream.mp3`, `/stream.aac`, `/stream.flac`, `/stream.wav`. `GET` listens; `HEAD` returns headers without subscribing. Unknown or disabled formats return **400**, unknown paths **404**, and other methods **405**. `format=ape` returns **501** because FFmpeg cannot encode APE.
+Legacy aliases: `/stream.mp3`, `/stream.aac`, `/stream.flac`, `/stream.wav`.
 
-Send `Icy-MetaData: 1` to receive UTF-8 `StreamTitle` updates. Each interval starts with audio, then a metadata length byte and the indicated number of 16-byte blocks. A zero length means the title has not changed. Without that request header the response body is just audio.
+Send `Icy-MetaData: 1` for UTF-8 `StreamTitle` updates.
 
-## Configuration
+## Configuration (station)
 
-Set station options in [`config/sys.config`](config/sys.config) before starting the application.
+Edit [`station/config/sys.config`](station/config/sys.config).
 
 | Key | Meaning |
 |-----|---------|
-| `music_dir` | Library directory, default `/var/lib/radio/music`. `RADIO_MUSIC_DIR` overrides it. |
-| `scan_interval_ms` | Rescan interval in milliseconds (default `5000`, positive). |
-| `listen_host` / `listen_port` | Bind address, default `127.0.0.1:8000`. `RADIO_LISTEN_PORT` overrides the port. |
-| `public_scheme` / `public_host` / `public_port` | Public URL and `icy-url`. Defaults to HTTP, `localhost` and the listening port. |
-| `default_format` | Default for `/stream` (`mp3`). If disabled, the first enabled format wins. |
-| `formats` | Nonempty list of live outputs, default `[mp3, aac, flac, wav]`. |
-| `bitrate_kbps` | MP3/AAC target, default `192`, clamped to 32–320. |
-| `icy_metaint` | Audio bytes per metadata interval (default `16000`, positive). |
-| `station_name` | Fallback `icy-name` when no track is playing. Otherwise the current filename without its extension is shown. |
+| `music_dir` | Library directory; `RADIO_MUSIC_DIR` overrides |
+| `scan_interval_ms` | Rescan interval (default `5000`) |
+| `listen_host` / `listen_port` | Bind; `RADIO_LISTEN_PORT` overrides port |
+| `public_scheme` / `public_host` / `public_port` | Public URL / `icy-url` |
+| `default_format` / `formats` | Live outputs |
+| `bitrate_kbps` | MP3/AAC target (32–320, default `192`) |
+| `icy_metaint` | Bytes per metadata interval |
+| `station_name` | Display / icy-name fallback |
 
-Enable fewer outputs to reduce CPU use, e.g. `{formats, [mp3, aac]}`. Use port `0` for an OS-assigned test port.
+## Dashboard
 
-## Playback
+See [`dashboard/README.md`](dashboard/README.md). Compose stack:
 
-The library is scanned recursively in sorted path order. New files append to the queue; removed files drop out of the upcoming queue without interrupting the current track. When the queue drains, the full library plays again. Unreadable tracks are skipped, with a retry delay after a failed pass.
-
-FFmpeg decodes each track once to **44.1 kHz, stereo, 16-bit PCM**. That sample clock feeds WAV directly and one continuous encoder per enabled compressed format. FLAC is lossless relative to the station PCM, not necessarily the original file. Each listener receives its own WAV or FLAC header, including when joining mid-track.
-
-In the Erlang shell:
-
-```erlang
-radio_playlist:now_playing().
-radio_playlist:queue().
-radio_playlist:skip().
-radio_library:size().
-radio_hub:listener_count(mp3).
-radio_listener:port().
-radio_config:stream_url().
-radio_config:stream_url(flac).
+```bash
+docker compose up --build
 ```
 
-## Gateway and releases
-
-For a public station, replace `radio.example.com` in the [Caddy 2 site](deploy/Caddyfile) or the [nginx `http {}` snippet](deploy/nginx.conf). Both forward to `127.0.0.1:8000` without response buffering or compression. Caddy manages HTTPS; configure TLS separately for nginx. Set `public_scheme`, `public_host` and `public_port` to the external address.
-
-**Start with a fresh installation for this revision.** Its process state and supervision differ from earlier builds. `./scripts/build-release.sh` produces `_build/releases/radio-0.1.0.tar.gz`. Extract it into an empty directory outside `_build` and retain the original archive. See [local releases and compatible patch upgrades](deploy/UPGRADES.md) for installation, upgrade and dev reload commands.
+Postgres and the station port stay unpublished; dashboard listens on `8091`.
 
 ## Verification
 
 ```bash
-rebar3 eunit
-rebar3 xref
-python3 scripts/test-gateways.py
-./scripts/test-release.sh
+cd station && rebar3 eunit && rebar3 xref
+python3 station/scripts/test-gateways.py
+./station/scripts/test-release.sh
+
+cd dashboard && pip install -e ".[dev]" && pytest
+cd spa && npm install && npm run build
 ```
 
-EUnit uses temporary audio, loopback sockets and FFmpeg to verify mid-track joins and decode both sides of a track change. The gateway test uses Python 3.8+ and skips missing proxy binaries. The release test builds and upgrades a disposable installation. None needs a running station or your music library.
+## Releases
+
+Host/tarball OTP releases and hot upgrades: [`station/deploy/UPGRADES.md`](station/deploy/UPGRADES.md).
+Docker image replace is a full BEAM restart, not an OTP hot-upgrade path.
