@@ -107,9 +107,17 @@ export function getLibrary() {
   return api<LibraryPayload>("/api/library")
 }
 
-export async function uploadLibraryFile(file: File) {
+export type LibraryUploadResult =
+  | LibraryTrack
+  | { tracks: LibraryTrack[]; count: number }
+
+export async function uploadLibraryFile(
+  file: File,
+  relativePath?: string,
+): Promise<LibraryUploadResult> {
   const body = new FormData()
   body.append("file", file)
+  if (relativePath) body.append("relative_path", relativePath)
   const res = await fetch("/api/library", {
     method: "POST",
     credentials: "include",
@@ -125,7 +133,7 @@ export async function uploadLibraryFile(file: File) {
     }
     throw new Error(detail)
   }
-  return res.json() as Promise<LibraryTrack>
+  return res.json() as Promise<LibraryUploadResult>
 }
 
 export function deleteLibraryFile(path: string) {

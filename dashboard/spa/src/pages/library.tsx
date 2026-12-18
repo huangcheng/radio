@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react"
 import { useNavigate } from "@tanstack/react-router"
-import { Trash2, Upload } from "lucide-react"
+import { FolderUp, Trash2, Upload } from "lucide-react"
 
 import {
   deleteLibraryFile,
@@ -30,8 +30,8 @@ const AUDIO_EXT = new Set([
   ".mp4",
 ])
 
-const ACCEPT =
-  ".mp3,.flac,.wav,.m4a,.aac,.ogg,.opus,.wma,.aiff,.aif,.alac,.mp4,audio/*"
+const ACCEPT_FILES =
+  ".mp3,.flac,.wav,.m4a,.aac,.ogg,.opus,.wma,.aiff,.aif,.alac,.mp4,.zip,audio/*,application/zip"
 
 function formatBytes(n: number) {
   if (n < 1024) return `${n} B`
@@ -39,16 +39,35 @@ function formatBytes(n: number) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`
 }
 
+function fileExt(name: string) {
+  const dot = name.lastIndexOf(".")
+  if (dot < 0) return ""
+  return name.slice(dot).toLowerCase()
+}
+
+function isZipFile(file: File) {
+  if (fileExt(file.name) === ".zip") return true
+  return (
+    file.type === "application/zip" ||
+    file.type === "application/x-zip-compressed"
+  )
+}
+
 function isAudioFile(file: File) {
   if (file.type.startsWith("audio/")) return true
-  const dot = file.name.lastIndexOf(".")
-  if (dot < 0) return false
-  return AUDIO_EXT.has(file.name.slice(dot).toLowerCase())
+  return AUDIO_EXT.has(fileExt(file.name))
+}
+
+function relativePathOf(file: File): string | undefined {
+  const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath
+  if (rel && rel.includes("/")) return rel
+  return undefined
 }
 
 export function LibraryPage() {
   const nav = useNavigate()
-  const inputRef = useRef<HTMLInputElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const folderInputRef = useRef<HTMLInputElement | null>(null)
   const dragDepth = useRef(0)
   const [me, setMe] = useState<MePayload | null>(null)
   const [musicDir, setMusicDir] = useState("")
@@ -97,9 +116,12 @@ export function LibraryPage() {
       return
     }
     const all = Array.from(fileList as FileList | File[])
-    const files = all.filter(isAudioFile)
-    if (!files.length) {
-      setError("Drop audio files (FLAC, MP3, WAV, AAC, …).")
+    const zips = all.filter(isZipFile)
+    const nested = all.filter((f) => !isZipFile(f) && isAudioFile(f) && relativePathOf(f))
+    const flat = all.filter((f) => !isZipFile(f) && isAudioFile(f) && !relativePathOf(f))
+    const actionable = zips.length + nested.length + flat.length
+    if (!actionable) {
+      setError("Drop audio, a .zip album, or an album folder.")
       setMessage(null)
       return
     }
@@ -107,23 +129,32 @@ export function LibraryPage() {
     setError(null)
     setMessage(null)
     try {
-      const uploaded: string[] = []
-      for (const file of files) {
+      let uploaded = 0
+      for (const file of zips) {
+        const result = await uploadLibraryFile(file)
+        uploaded += "count" in result ? result.count : 1
+      }
+      for (const file of nested) {
+        await uploadLibraryFile(file, relativePathOf(file))
+        uploaded += 1
+      }
+      for (const file of flat) {
         await uploadLibraryFile(file)
-        uploaded.push(file.name)
+        uploaded += 1
       }
       await refresh()
-      const skipped = all.length - files.length
+      const skipped = all.length - actionable
       const base =
-        uploaded.length === 1
-          ? `Uploaded ${uploaded[0]}. Station rescans within a few seconds.`
-          : `Uploaded ${uploaded.length} files. Station rescans within a few seconds.`
+        uploaded === 1
+          ? "Uploaded 1 track. Station rescans within a few seconds."
+          : `Uploaded ${uploaded} tracks. Station rescans within a few seconds.`
       setMessage(skipped > 0 ? `${base} Skipped ${skipped} non-audio.` : base)
     } catch (err) {
       setError(err instanceof Error ? err.message : "upload failed")
     } finally {
       setBusy(false)
-      if (inputRef.current) inputRef.current.value = ""
+      if (fileInputRef.current) fileInputRef.current.value = ""
+      if (folderInputRef.current) folderInputRef.current.value = ""
     }
   }
 
@@ -183,16 +214,25 @@ export function LibraryPage() {
   return (
     <AdminShell
       title="Library"
-      description="Drop audio onto this page, or use Upload. Changes appear after the next library scan."
+      description="Drop audio, a zip, or an album folder. Changes appear after the next library scan."
       username={me.username}
       onLogout={onLogout}
     >
       <input
-        ref={inputRef}
+        ref={fileInputRef}
         type="file"
         className="hidden"
-        accept={ACCEPT}
+        accept={ACCEPT_FILES}
         multiple
+        onChange={(e) => void uploadFiles(e.target.files)}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        className="hidden"
+        multiple
+        // @ts-expect-error webkitdirectory is non-standard but widely supported
+        webkitdirectory=""
         onChange={(e) => void uploadFiles(e.target.files)}
       />
 
@@ -214,17 +254,27 @@ export function LibraryPage() {
             aria-hidden
           >
             <p className="rounded-md border border-primary bg-card px-4 py-2 text-sm font-medium text-foreground shadow-sm">
-              Drop audio to upload
+              Drop audio, zip, or album folder
             </p>
           </div>
         ) : null}
 
         <div className="flex flex-col gap-4 px-1 pt-1 sm:flex-row sm:items-center sm:justify-between">
           <p className="font-mono text-[12px] break-all text-muted-foreground">{musicDir || "…"}</p>
-          <Button disabled={busy} onClick={() => inputRef.current?.click()}>
-            <Upload className="size-4" />
-            Upload
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => folderInputRef.current?.click()}
+            >
+              <FolderUp className="size-4" />
+              Album folder
+            </Button>
+            <Button disabled={busy} onClick={() => fileInputRef.current?.click()}>
+              <Upload className="size-4" />
+              Upload
+            </Button>
+          </div>
         </div>
 
         {error ? <p className="px-1 text-sm text-destructive">{error}</p> : null}
@@ -239,15 +289,15 @@ export function LibraryPage() {
             <button
               type="button"
               disabled={busy}
-              onClick={() => inputRef.current?.click()}
+              onClick={() => fileInputRef.current?.click()}
               className="flex w-full flex-col items-center gap-2 px-5 py-14 text-center transition-colors hover:bg-muted/40 disabled:opacity-60"
             >
               <Upload className="size-5 text-muted-foreground" />
               <p className="text-sm text-muted-foreground">
-                Drag audio here, or click to choose files.
+                Drag audio, a zip, or an album folder here — or click to choose files.
               </p>
               <p className="font-mono text-[11px] text-muted-foreground/80">
-                FLAC · MP3 · WAV · AAC · OGG
+                FLAC · MP3 · WAV · AAC · ZIP
               </p>
             </button>
           ) : (

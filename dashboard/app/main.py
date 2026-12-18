@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
@@ -170,9 +170,16 @@ async def library_list(_user: auth.RequireUser) -> dict[str, Any]:
 async def library_upload(
     _user: auth.RequireUser,
     file: UploadFile = File(...),
+    relative_path: str | None = Form(None),
 ) -> dict[str, Any]:
+    """Upload audio, a .zip album, or a nested path (folder upload via relative_path)."""
     REQUESTS.labels(route="library_upload").inc()
     root = await library.music_root()
+    name = Path(file.filename or "").name
+    if Path(name).suffix.lower() == ".zip":
+        return await library.save_zip_upload(root, file)
+    if relative_path and relative_path.strip():
+        return await library.save_relative_upload(root, file, relative_path)
     return await library.save_upload(root, file)
 
 
