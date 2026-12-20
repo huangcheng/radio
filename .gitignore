@@ -58,3 +58,4 @@ listen-*.png
 egg-info
 dashboard/radio_dashboard.egg-info/
 dashboard/spa/.ui-*.png
+.superpowers/
