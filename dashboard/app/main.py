@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
@@ -38,8 +38,8 @@ app = FastAPI(title="Radio Dashboard", version="0.1.0", lifespan=lifespan)
 
 
 class LoginBody(BaseModel):
-    username: str = Field(min_length=1)
-    password: str = Field(min_length=1)
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
 
 
 class PlaylistBody(BaseModel):
@@ -201,17 +201,29 @@ async def auth_status() -> dict[str, Any]:
 
 
 @app.post("/api/auth/login")
-async def login(body: LoginBody, response: Response) -> dict[str, str]:
+async def login(body: LoginBody, response: Response, request: Request) -> dict[str, str]:
+    ip = request.client.host if request.client else "?"
+    auth.check_login_rate(body.username, ip)
     row = await auth.get_user_by_username(body.username)
-    if row is None or not auth.verify_password(row["password_hash"], body.password):
+    if row is None:
+        # Constant-work verify: unknown usernames must not answer faster.
+        auth.verify_password(auth.dummy_hash(), body.password)
+        auth.note_login_failure(body.username, ip)
         raise HTTPException(status_code=401, detail="invalid username or password")
-    token = auth.mint_token(row["username"], row["id"])
+    if not auth.verify_password(row["password_hash"], body.password):
+        auth.note_login_failure(body.username, ip)
+        raise HTTPException(status_code=401, detail="invalid username or password")
+    auth.reset_login_rate(body.username, ip)
+    token = auth.mint_token(row["username"], row["id"], row["token_version"])
     auth.set_session_cookie(response, token)
     return {"token": token, "username": row["username"]}
 
 
 @app.post("/api/auth/logout")
-async def logout(response: Response) -> dict[str, bool]:
+async def logout(response: Response, user: auth.RequireUser) -> dict[str, bool]:
+    # Revoke server-side: clearing the cookie alone leaves the bearer token
+    # valid, and an unauthenticated logout is a cross-site nuisance vector.
+    await auth.revoke_sessions(user["id"])
     auth.clear_session_cookie(response)
     return {"ok": True}
 
