@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from . import auth, database, library, playlists
 from . import station as station_client
 from .config import settings
+from .limits import BodyLimitMiddleware
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("radio.dashboard")
@@ -35,6 +36,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Radio Dashboard", version="0.1.0", lifespan=lifespan)
+# Reject oversized bodies before FastAPI parses (and spools) them pre-auth.
+app.add_middleware(BodyLimitMiddleware)
 
 
 class LoginBody(BaseModel):

@@ -15,6 +15,9 @@ radio.example.com {
 		}
 	}
 	handle {
+		request_body {
+			max_size 600MB
+		}
 		reverse_proxy 127.0.0.1:8091
 	}
 }
