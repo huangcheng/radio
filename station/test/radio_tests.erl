@@ -104,8 +104,13 @@ playlists_resolve_test() ->
         ok = file:write_file(filename:join(Dir, ".playlists.json"), json:encode(Doc)),
         {ok, "chill", [B, A]} = radio_playlists:resolve(<<"chill">>, Catalog),
         {error, unknown_playlist} = radio_playlists:resolve("nope", Catalog),
+        %% The dashboard owns durable writes: set_active must not touch
+        %% the file (a stale station snapshot would resurrect deletes).
+        Path = filename:join(Dir, ".playlists.json"),
+        {ok, Before} = file:read_file(Path),
         ok = radio_playlists:set_active("chill"),
-        ?assertEqual("chill", radio_playlists:active())
+        {ok, After} = file:read_file(Path),
+        ?assertEqual(Before, After)
     after
         application:unset_env(radio, music_dir),
         ok = file:del_dir_r(Dir)

@@ -2,6 +2,7 @@
 
 import io
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -214,3 +215,98 @@ async def test_relative_upload_traversal_rejected(tmp_path: Path):
             "../outside.flac",
         )
     assert exc.value.status_code == 400
+
+
+def test_playlists_mutate_reloads_under_lock(tmp_path: Path, monkeypatch):
+    """A write committed between lock acquisition and the reload must be
+    observed by the mutation fn (reload happens inside the lock)."""
+    root = tmp_path / "music"
+    root.mkdir()
+    playlists_mod.list_playlists(root)  # create the file
+
+    real_lock = playlists_mod._locked
+
+    @contextmanager
+    def lock_then_concurrent_write(r):
+        with real_lock(r):
+            # Simulate a writer that committed just before we took the lock.
+            other = playlists_mod.load_doc(r)
+            other["playlists"]["other"] = {"name": "Other", "tracks": []}
+            playlists_mod.save_doc(r, other)
+            yield
+
+    monkeypatch.setattr(playlists_mod, "_locked", lock_then_concurrent_write)
+    seen = {}
+
+    def observe(doc):
+        seen.update(doc["playlists"])
+        doc["playlists"]["mine"] = {"name": "Mine", "tracks": []}
+        return doc
+
+    playlists_mod.mutate_doc(root, observe)
+    assert "other" in seen, "mutate_doc did not reload inside the lock"
+    final = playlists_mod.load_doc(root)
+    assert "other" in final["playlists"] and "mine" in final["playlists"]
+
+
+def test_save_doc_leaves_no_tmp_files(tmp_path: Path):
+    root = tmp_path / "music"
+    root.mkdir()
+    playlists_mod.list_playlists(root)
+    leftovers = [p.name for p in root.iterdir() if ".tmp" in p.name]
+    assert leftovers == []
+
+
+async def test_activate_station_first_no_persist_on_failure(monkeypatch, tmp_path: Path):
+    from app import main as main_mod
+    from app.station import StationError
+
+    root = tmp_path / "music"
+    root.mkdir()
+    (root / "a.flac").write_bytes(b"a")
+    playlists_mod.upsert_playlist(root, "chill", "Chill", ["a.flac"])
+
+    async def fake_root():
+        return root
+
+    monkeypatch.setattr(main_mod.library, "music_root", fake_root)
+    called = {"local": False}
+
+    def fake_local(root, slug):
+        called["local"] = True
+        return {}
+
+    monkeypatch.setattr(main_mod.playlists, "set_active_local", fake_local)
+
+    async def failing_post(path):
+        raise StationError("station returned 503")
+
+    monkeypatch.setattr(main_mod.station_client, "post_json", failing_post)
+    body = main_mod.ActivatePlaylistBody(playlist="chill")
+    with pytest.raises(HTTPException) as exc:
+        await main_mod.playlists_activate(body, _user={"id": 1, "username": "admin"})
+    assert exc.value.status_code == 502
+    assert not called["local"], "persisted active flag despite station failure"
+
+
+async def test_delete_propagation_failure_surfaces(monkeypatch, tmp_path: Path):
+    from app import main as main_mod
+    from app.station import StationError
+
+    root = tmp_path / "music"
+    root.mkdir()
+    (root / "a.flac").write_bytes(b"a")
+    playlists_mod.upsert_playlist(root, "chill", "Chill", ["a.flac"])
+
+    async def fake_root():
+        return root
+
+    monkeypatch.setattr(main_mod.library, "music_root", fake_root)
+
+    async def failing_post(path):
+        raise StationError("station unreachable")
+
+    monkeypatch.setattr(main_mod.station_client, "post_json", failing_post)
+    with pytest.raises(HTTPException) as exc:
+        await main_mod.playlists_delete("chill", _user={"id": 1, "username": "admin"})
+    assert exc.value.status_code == 502

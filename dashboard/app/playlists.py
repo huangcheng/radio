@@ -1,17 +1,27 @@
-"""Named playlists stored as `{music_dir}/.playlists.json`."""
+"""Named playlists stored as `{music_dir}/.playlists.json`.
+
+The dashboard is the only durable writer. Mutations take an exclusive
+file lock and reload the document inside it, so concurrent requests and
+external edits cannot be clobbered by a stale load-then-write.
+"""
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import re
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import HTTPException
 
 from .library import _safe_rel, _zip_archive_for_rel, list_tracks
 
 PLAYLISTS_FILE = ".playlists.json"
+LOCK_FILE = ".playlists.lock"
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
@@ -53,10 +63,39 @@ def load_doc(root: Path) -> dict[str, Any]:
 
 def save_doc(root: Path, doc: dict[str, Any]) -> None:
     path = playlists_path(root)
-    tmp = path.with_suffix(".json.tmp")
     payload = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
-    tmp.write_text(payload, encoding="utf-8")
-    tmp.replace(path)
+    # Unique tmp name: a fixed name races with any other writer.
+    fd, tmp_name = tempfile.mkstemp(dir=root, prefix=".playlists-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def _locked(root: Path):
+    lock_path = root / LOCK_FILE
+    with open(lock_path, "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def mutate_doc(root: Path, fn: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+    """Apply fn to a freshly loaded doc under an exclusive lock, then save."""
+    with _locked(root):
+        doc = load_doc(root)
+        updated = fn(doc)
+        save_doc(root, updated)
+        return updated
 
 
 def validate_slug(slug: str, *, allow_all: bool = True) -> str:
@@ -174,16 +213,22 @@ def upsert_playlist(root: Path, slug: str, name: str, tracks: list[str] | None) 
     if slug == "all":
         if tracks is not None:
             raise HTTPException(status_code=400, detail="'all' playlist always uses the full library")
-        doc = load_doc(root)
-        doc["playlists"]["all"] = {"name": name.strip() or "All tracks", "tracks": None}
-        save_doc(root, doc)
+
+        def apply(doc: dict[str, Any]) -> dict[str, Any]:
+            doc["playlists"]["all"] = {"name": name.strip() or "All tracks", "tracks": None}
+            return doc
+
+        mutate_doc(root, apply)
         return list_playlists(root)
     if tracks is None:
         raise HTTPException(status_code=400, detail="named playlists require a tracks array")
     refs = validate_track_paths(root, tracks)
-    doc = load_doc(root)
-    doc["playlists"][slug] = {"name": name.strip() or slug, "tracks": refs}
-    save_doc(root, doc)
+
+    def apply(doc: dict[str, Any]) -> dict[str, Any]:
+        doc["playlists"][slug] = {"name": name.strip() or slug, "tracks": refs}
+        return doc
+
+    mutate_doc(root, apply)
     return list_playlists(root)
 
 
@@ -191,21 +236,27 @@ def delete_playlist(root: Path, slug: str) -> dict[str, Any]:
     slug = validate_slug(slug, allow_all=True)
     if slug == "all":
         raise HTTPException(status_code=400, detail="cannot delete the built-in 'all' playlist")
-    doc = load_doc(root)
-    if slug not in doc["playlists"]:
-        raise HTTPException(status_code=404, detail="playlist not found")
-    del doc["playlists"][slug]
-    if doc["active"] == slug:
-        doc["active"] = "all"
-    save_doc(root, doc)
+
+    def apply(doc: dict[str, Any]) -> dict[str, Any]:
+        if slug not in doc["playlists"]:
+            raise HTTPException(status_code=404, detail="playlist not found")
+        del doc["playlists"][slug]
+        if doc["active"] == slug:
+            doc["active"] = "all"
+        return doc
+
+    mutate_doc(root, apply)
     return list_playlists(root)
 
 
 def set_active_local(root: Path, slug: str) -> dict[str, Any]:
     slug = validate_slug(slug)
-    doc = load_doc(root)
-    if slug not in doc["playlists"]:
-        raise HTTPException(status_code=404, detail="playlist not found")
-    doc["active"] = slug
-    save_doc(root, doc)
+
+    def apply(doc: dict[str, Any]) -> dict[str, Any]:
+        if slug not in doc["playlists"]:
+            raise HTTPException(status_code=404, detail="playlist not found")
+        doc["active"] = slug
+        return doc
+
+    mutate_doc(root, apply)
     return list_playlists(root)

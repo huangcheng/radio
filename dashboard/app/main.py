@@ -169,13 +169,14 @@ async def playlists_delete(slug: str, _user: auth.RequireUser) -> Any:
     REQUESTS.labels(route="playlists_delete").inc()
     root = await library.music_root()
     result = playlists.delete_playlist(root, slug)
-    # If we fell back to all, tell the station.
+    # Tell the station which playlist is now active; surface failures so
+    # the operator knows the broadcast may still use the old selection.
     try:
         await station_client.post_json(
             f"/playlist/activate?playlist={result['active']}"
         )
-    except station_client.StationError:
-        pass
+    except station_client.StationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return result
 
 
@@ -183,12 +184,16 @@ async def playlists_delete(slug: str, _user: auth.RequireUser) -> Any:
 async def playlists_activate(body: ActivatePlaylistBody, _user: auth.RequireUser) -> Any:
     REQUESTS.labels(route="playlists_activate").inc()
     root = await library.music_root()
-    result = playlists.set_active_local(root, body.playlist)
+    # Validate the slug exists without persisting, switch the station
+    # first, and write the durable active flag only when it agreed.
+    doc = playlists.load_doc(root)
+    if body.playlist not in doc["playlists"]:
+        raise HTTPException(status_code=404, detail="playlist not found")
     try:
         await station_client.post_json(f"/playlist/activate?playlist={body.playlist}")
     except station_client.StationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-    return result
+    return playlists.set_active_local(root, body.playlist)
 
 
 @app.get("/metrics")

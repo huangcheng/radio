@@ -120,22 +120,16 @@ resolve(Slug0, Catalog) ->
             end
     end.
 
-%% @doc Persist active slug when music_dir is writable. Read-only mounts
-%% keep activation in memory only (dashboard writes the durable file).
+%% @doc Record the active slug in memory only. The dashboard owns the
+%% durable `.playlists.json`; a station write-back of a stale snapshot
+%% would resurrect deleted playlists and clobber concurrent edits.
 -spec set_active(slug() | binary()) -> ok | {error, unknown_playlist}.
 set_active(Slug0) ->
     Slug = to_list(Slug0),
     {_, Playlists} = load(),
     case maps:is_key(Slug, Playlists) of
-        false ->
-            {error, unknown_playlist};
-        true ->
-            case write({Slug, Playlists}) of
-                ok -> ok;
-                {error, Reason} ->
-                    logger:warning("radio_playlists: set_active write failed: ~p", [Reason]),
-                    ok
-            end
+        false -> {error, unknown_playlist};
+        true -> ok
     end.
 
 %% ------------------------------------------------------------------
