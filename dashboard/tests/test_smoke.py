@@ -310,3 +310,25 @@ async def test_delete_propagation_failure_surfaces(monkeypatch, tmp_path: Path):
     with pytest.raises(HTTPException) as exc:
         await main_mod.playlists_delete("chill", _user={"id": 1, "username": "admin"})
     assert exc.value.status_code == 502
+
+
+def test_playlist_refs_are_root_relative(tmp_path: Path):
+    """Refs must not embed host-specific absolute paths: the station joins
+    them onto its own music_dir (symlinked paths like /tmp vs /private/tmp
+    must not break resolution)."""
+    root = tmp_path / "music"
+    root.mkdir()
+    (root / "a.flac").write_bytes(b"a")
+    (root / "album.zip").write_bytes(_make_zip({"Album/01.flac": b"z"}))
+
+    ref = playlists_mod.library_path_to_ref(root, "a.flac")
+    assert ref == "a.flac", f"expected root-relative ref, got {ref}"
+    zref = playlists_mod.library_path_to_ref(root, "album.zip/Album/01.flac")
+    assert zref == "zip:album.zip!Album/01.flac", f"got {zref}"
+    assert playlists_mod.ref_to_library_path(root, ref) == "a.flac"
+    assert playlists_mod.ref_to_library_path(root, zref) == "album.zip/Album/01.flac"
+    # Legacy absolute refs still display and validate.
+    abs_ref = str((root / "a.flac").resolve())
+    assert playlists_mod.ref_to_library_path(root, abs_ref) == "a.flac"
+    refs = playlists_mod.validate_track_paths(root, [abs_ref, "a.flac"])
+    assert refs == ["a.flac"]

@@ -95,6 +95,8 @@ list() ->
     end, [], Playlists).
 
 %% @doc Resolve a slug to an ordered track list present in Catalog.
+%% Refs are root-relative (plain or zip:<zip-rel>!<member>); legacy
+%% absolute refs are accepted unchanged.
 -spec resolve(slug() | binary(), [track_ref()]) ->
     {ok, slug(), [track_ref()]} | {error, unknown_playlist}.
 resolve(Slug0, Catalog) ->
@@ -109,16 +111,34 @@ resolve(Slug0, Catalog) ->
                     {ok, Slug, Catalog};
                 Tracks when is_list(Tracks) ->
                     CatalogSet = maps:from_keys([to_list(T) || T <- Catalog], true),
-                    Resolved = [
-                        to_list(T)
-                     || T <- Tracks,
-                        maps:is_key(to_list(T), CatalogSet)
-                    ],
+                    Resolved = lists:filtermap(fun(T) ->
+                        Ref = absolutize_ref(to_list(T)),
+                        case maps:is_key(Ref, CatalogSet) of
+                            true -> {true, Ref};
+                            false -> false
+                        end
+                    end, Tracks),
                     {ok, Slug, Resolved};
                 _ ->
                     {ok, Slug, []}
             end
     end.
+
+%% Join root-relative refs onto music_dir; keep absolute refs as-is.
+absolutize_ref("zip:" ++ Rest) ->
+    case string:split(Rest, "!", leading) of
+        [Zip, Member] when Zip =/= "", Member =/= "" ->
+            radio_zip:make_uri(absolutize_path(Zip), Member);
+        _ ->
+            "zip:" ++ Rest
+    end;
+absolutize_ref(Ref) ->
+    absolutize_path(Ref).
+
+absolutize_path("/" ++ _ = Abs) ->
+    Abs;
+absolutize_path(Rel) ->
+    filename:join(radio_config:music_dir(), Rel).
 
 %% @doc Record the active slug in memory only. The dashboard owns the
 %% durable `.playlists.json`; a station write-back of a stale snapshot

@@ -106,6 +106,18 @@ playlists_resolve_test() ->
         ok = file:write_file(filename:join(Dir, ".playlists.json"), json:encode(Doc)),
         {ok, "chill", [B, A]} = radio_playlists:resolve(<<"chill">>, Catalog),
         {error, unknown_playlist} = radio_playlists:resolve("nope", Catalog),
+        %% Root-relative refs resolve against music_dir (dashboard form).
+        RelDoc = #{
+            <<"active">> => <<"rel">>,
+            <<"playlists">> => #{
+                <<"all">> => #{<<"name">> => <<"All tracks">>, <<"tracks">> => null},
+                <<"rel">> => #{<<"name">> => <<"Rel">>,
+                             <<"tracks">> => [<<"b.flac">>, <<"a.flac">>]}
+            }
+        },
+        ok = file:write_file(filename:join(Dir, ".playlists.json"), json:encode(RelDoc)),
+        {ok, "rel", [B, A]} = radio_playlists:resolve("rel", Catalog),
+        ok = file:write_file(filename:join(Dir, ".playlists.json"), json:encode(Doc)),
         %% The dashboard owns durable writes: set_active must not touch
         %% the file (a stale station snapshot would resurrect deletes).
         Path = filename:join(Dir, ".playlists.json"),

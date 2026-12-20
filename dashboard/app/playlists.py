@@ -111,7 +111,12 @@ def validate_slug(slug: str, *, allow_all: bool = True) -> str:
 
 
 def library_path_to_ref(root: Path, rel: str) -> str:
-    """Convert dashboard library path to a station track ref."""
+    """Convert dashboard library path to a station track ref.
+
+    Refs are root-relative (plain path or zip:<zip-rel>!<member>): the
+    station joins them onto its own music_dir. Absolute host paths would
+    break when the two processes see different path forms (symlinks).
+    """
     rel = rel.strip().lstrip("/")
     archive = _zip_archive_for_rel(root, rel)
     if archive is not None:
@@ -124,15 +129,18 @@ def library_path_to_ref(root: Path, rel: str) -> str:
         member = rel[len(prefix) :]
         if not member or ".." in Path(member).parts:
             raise HTTPException(status_code=400, detail=f"invalid zip member path: {rel}")
-        return f"zip:{archive.resolve().as_posix()}!{member}"
+        return f"zip:{zip_rel}!{member}"
     dest = _safe_rel(root, rel)
     if not dest.is_file():
         raise HTTPException(status_code=400, detail=f"unknown track: {rel}")
-    return str(dest.resolve())
+    return dest.relative_to(root).as_posix()
 
 
 def ref_to_library_path(root: Path, ref: str) -> str | None:
-    """Best-effort reverse of library_path_to_ref for API display."""
+    """Best-effort reverse of library_path_to_ref for API display.
+
+    Accepts root-relative refs and legacy absolute refs.
+    """
     root_res = root.resolve()
     if ref.startswith("zip:"):
         rest = ref[4:]
@@ -140,14 +148,18 @@ def ref_to_library_path(root: Path, ref: str) -> str | None:
             return None
         zip_path_s, member = rest.split("!", 1)
         try:
-            zip_path = Path(zip_path_s).resolve()
-            rel_zip = zip_path.relative_to(root_res).as_posix()
+            zip_path = Path(zip_path_s)
+            if not zip_path.is_absolute():
+                zip_path = root / zip_path
+            rel_zip = zip_path.resolve().relative_to(root_res).as_posix()
         except (ValueError, OSError):
             return None
         return f"{rel_zip}/{member}"
     try:
-        path = Path(ref).resolve()
-        return path.relative_to(root_res).as_posix()
+        path = Path(ref)
+        if not path.is_absolute():
+            path = root / path
+        return path.resolve().relative_to(root_res).as_posix()
     except (ValueError, OSError):
         return None
 
@@ -163,14 +175,10 @@ def validate_track_paths(root: Path, paths: list[str]) -> list[str]:
     for raw in paths:
         if not isinstance(raw, str) or not raw.strip():
             raise HTTPException(status_code=400, detail="empty track path")
-        rel = raw.strip().lstrip("/")
-        if rel not in known:
-            # Also accept already-absolute / zip refs that map back into known.
-            display = ref_to_library_path(root, rel)
-            if display is None or display not in known:
-                raise HTTPException(status_code=400, detail=f"unknown track: {raw}")
-            rel = display
-        ref = library_path_to_ref(root, rel)
+        display = ref_to_library_path(root, raw.strip())
+        if display is None or display not in known:
+            raise HTTPException(status_code=400, detail=f"unknown track: {raw}")
+        ref = library_path_to_ref(root, display)
         if ref in seen:
             continue
         seen.add(ref)
