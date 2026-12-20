@@ -67,7 +67,6 @@ def _is_junk_member(rel: str) -> bool:
 
 def _normalize_zip_member(name: str) -> str | None:
     """Return a safe relative posix path for a zip member, or None to skip."""
-    # Zip uses forward slashes; reject Windows drive / absolute / backslash tricks.
     raw = name.replace("\\", "/")
     if not raw or raw.endswith("/"):
         return None
@@ -82,6 +81,18 @@ def _normalize_zip_member(name: str) -> str | None:
     return rel
 
 
+def _zip_audio_members(zf: zipfile.ZipFile) -> list[tuple[str, zipfile.ZipInfo]]:
+    planned: list[tuple[str, zipfile.ZipInfo]] = []
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        rel = _normalize_zip_member(info.filename)
+        if rel is None:
+            continue
+        planned.append((rel, info))
+    return planned
+
+
 def _track_dict(root: Path, dest: Path) -> dict:
     st = dest.stat()
     rel = dest.relative_to(root).as_posix()
@@ -90,15 +101,45 @@ def _track_dict(root: Path, dest: Path) -> dict:
         "name": dest.name,
         "size": st.st_size,
         "mtime": int(st.st_mtime),
+        "source": "file",
+    }
+
+
+def _zip_member_track(zip_rel: str, member: str, size: int, mtime: int) -> dict:
+    path = f"{zip_rel}/{member}"
+    return {
+        "path": path,
+        "name": Path(member).name,
+        "size": size,
+        "mtime": mtime,
+        "source": "zip",
+        "zip": zip_rel,
     }
 
 
 def list_tracks(root: Path) -> list[dict]:
     items: list[dict] = []
-    for dirpath, _dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".cache"]
         base = Path(dirpath)
         for name in filenames:
             path = base / name
+            if path.suffix.lower() == ".zip":
+                zip_rel = path.relative_to(root).as_posix()
+                try:
+                    st = path.stat()
+                    mtime = int(st.st_mtime)
+                except OSError:
+                    mtime = 0
+                try:
+                    with zipfile.ZipFile(path) as zf:
+                        for member, info in _zip_audio_members(zf):
+                            items.append(
+                                _zip_member_track(zip_rel, member, info.file_size, mtime)
+                            )
+                except zipfile.BadZipFile:
+                    continue
+                continue
             if not _is_audio(path):
                 continue
             rel = path.relative_to(root).as_posix()
@@ -115,6 +156,7 @@ def list_tracks(root: Path) -> list[dict]:
                     "name": name,
                     "size": size,
                     "mtime": mtime,
+                    "source": "file",
                 }
             )
     items.sort(key=lambda x: x["path"].lower())
@@ -159,9 +201,17 @@ async def save_relative_upload(root: Path, file: UploadFile, relative_path: str)
 
 
 async def save_zip_upload(root: Path, file: UploadFile) -> dict:
+    """Store the .zip as-is under music_dir (station expands members on scan)."""
     name = Path(file.filename or "").name
     if not name or Path(name).suffix.lower() != ".zip":
         raise HTTPException(status_code=400, detail="expected a .zip file")
+    dest = (root / name).resolve()
+    try:
+        dest.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="path escapes music_dir") from exc
+    if dest.exists():
+        raise HTTPException(status_code=409, detail=f"already exists: {name}")
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="empty file")
@@ -171,39 +221,44 @@ async def save_zip_upload(root: Path, file: UploadFile) -> dict:
         raise HTTPException(status_code=400, detail="invalid zip file") from exc
 
     with zf:
-        planned: list[tuple[str, zipfile.ZipInfo]] = []
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            rel = _normalize_zip_member(info.filename)
-            if rel is None:
-                continue
-            _safe_rel(root, rel)
-            planned.append((rel, info))
-
+        planned = _zip_audio_members(zf)
         if not planned:
             raise HTTPException(status_code=400, detail="zip contains no audio files")
-
         for rel, _info in planned:
-            if (root / rel).exists():
-                raise HTTPException(status_code=409, detail=f"already exists: {rel}")
+            if ".." in PurePosixPath(rel).parts:
+                raise HTTPException(status_code=400, detail=f"invalid zip path: {rel}")
 
-        tracks: list[dict] = []
-        for rel, info in planned:
-            dest = root / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info) as src:
-                payload = src.read()
-            if not payload:
-                raise HTTPException(status_code=400, detail=f"empty zip member: {rel}")
-            dest.write_bytes(payload)
-            tracks.append(_track_dict(root, dest))
-
+    dest.write_bytes(data)
+    st = dest.stat()
+    mtime = int(st.st_mtime)
+    zip_rel = name
+    tracks = [
+        _zip_member_track(zip_rel, member, info.file_size, mtime) for member, info in planned
+    ]
     tracks.sort(key=lambda t: t["path"].lower())
-    return {"tracks": tracks, "count": len(tracks)}
+    return {"tracks": tracks, "count": len(tracks), "zip": zip_rel}
+
+
+def _zip_archive_for_rel(root: Path, rel: str) -> Path | None:
+    """If rel is a .zip or a virtual member path under a .zip, return the archive path."""
+    parts = PurePosixPath(rel.strip().lstrip("/")).parts
+    if not parts:
+        return None
+    for i, part in enumerate(parts):
+        if part.lower().endswith(".zip"):
+            zip_rel = "/".join(parts[: i + 1])
+            target = _safe_rel(root, zip_rel)
+            if target.is_file() and target.suffix.lower() == ".zip":
+                return target
+            return None
+    return None
 
 
 def delete_track(root: Path, rel: str) -> None:
+    archive = _zip_archive_for_rel(root, rel)
+    if archive is not None:
+        archive.unlink()
+        return
     target = _safe_rel(root, rel)
     if not target.is_file():
         raise HTTPException(status_code=404, detail="file not found")

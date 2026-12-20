@@ -11,6 +11,7 @@ export type StatusPayload = {
 export type FullStatusPayload = StatusPayload & {
   now_playing: Track | null
   current_index: number | null
+  active_playlist?: string
   playlist: Track[]
   queue: Track[]
 }
@@ -95,6 +96,8 @@ export type LibraryTrack = {
   name: string
   size: number
   mtime: number
+  source?: "file" | "zip"
+  zip?: string
 }
 
 export type LibraryPayload = {
@@ -109,7 +112,7 @@ export function getLibrary() {
 
 export type LibraryUploadResult =
   | LibraryTrack
-  | { tracks: LibraryTrack[]; count: number }
+  | { tracks: LibraryTrack[]; count: number; zip?: string }
 
 export async function uploadLibraryFile(
   file: File,
@@ -139,4 +142,45 @@ export async function uploadLibraryFile(
 export function deleteLibraryFile(path: string) {
   const q = new URLSearchParams({ path })
   return api<{ ok: boolean }>(`/api/library?${q}`, { method: "DELETE" })
+}
+
+export function skipTrack() {
+  return api<{ ok: boolean }>("/api/control/skip", { method: "POST" })
+}
+
+export type PlaylistInfo = {
+  slug: string
+  name: string
+  tracks: string[] | null
+  track_count: number | null
+  active: boolean
+}
+
+export type PlaylistsPayload = {
+  active: string
+  playlists: PlaylistInfo[]
+}
+
+export function getPlaylists() {
+  return api<PlaylistsPayload>("/api/playlists")
+}
+
+export function savePlaylist(slug: string, name: string, tracks: string[] | null) {
+  return api<PlaylistsPayload>(`/api/playlists/${encodeURIComponent(slug)}`, {
+    method: "PUT",
+    body: JSON.stringify({ name, tracks }),
+  })
+}
+
+export function deletePlaylist(slug: string) {
+  return api<PlaylistsPayload>(`/api/playlists/${encodeURIComponent(slug)}`, {
+    method: "DELETE",
+  })
+}
+
+export function activatePlaylist(playlist: string) {
+  return api<PlaylistsPayload>("/api/playlists/activate", {
+    method: "POST",
+    body: JSON.stringify({ playlist }),
+  })
 }

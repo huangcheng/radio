@@ -34,15 +34,25 @@ class StationError(Exception):
 
 
 async def get_json(path: str) -> Any:
+    return await _request_json("GET", path)
+
+
+async def post_json(path: str) -> Any:
+    return await _request_json("POST", path)
+
+
+async def _request_json(method: str, path: str) -> Any:
     url = settings.station_url.rstrip("/") + path
     try:
         async with httpx.AsyncClient(timeout=settings.station_timeout_sec) as client:
-            response = await client.get(url)
+            response = await client.request(method, url)
     except httpx.HTTPError as exc:
-        logger.warning("station %s failed: %s", path, exc)
+        logger.warning("station %s %s failed: %s", method, path, exc)
         raise StationError("station unreachable") from exc
     if response.status_code >= 400:
         raise StationError(f"station returned {response.status_code}", status_code=502)
+    if not response.content:
+        return {"ok": True}
     return response.json()
 
 

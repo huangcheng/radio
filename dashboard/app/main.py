@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
 from pydantic import BaseModel, Field
 
-from . import auth, database, library
+from . import auth, database, library, playlists
 from . import station as station_client
 from .config import settings
 
@@ -40,6 +40,15 @@ app = FastAPI(title="Radio Dashboard", version="0.1.0", lifespan=lifespan)
 class LoginBody(BaseModel):
     username: str = Field(min_length=1)
     password: str = Field(min_length=1)
+
+
+class PlaylistBody(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    tracks: list[str] | None = None
+
+
+class ActivatePlaylistBody(BaseModel):
+    playlist: str = Field(min_length=1, max_length=64)
 
 
 def _setup_otel() -> None:
@@ -122,6 +131,61 @@ async def full_config(_user: auth.RequireUser) -> Any:
         return await station_client.get_json("/config")
     except station_client.StationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.post("/api/control/skip")
+async def skip_track(_user: auth.RequireUser) -> Any:
+    """Skip the current track on the private station."""
+    REQUESTS.labels(route="control_skip").inc()
+    try:
+        return await station_client.post_json("/skip")
+    except station_client.StationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.get("/api/playlists")
+async def playlists_list(_user: auth.RequireUser) -> Any:
+    REQUESTS.labels(route="playlists_list").inc()
+    root = await library.music_root()
+    return playlists.list_playlists(root)
+
+
+@app.put("/api/playlists/{slug}")
+async def playlists_upsert(
+    slug: str,
+    body: PlaylistBody,
+    _user: auth.RequireUser,
+) -> Any:
+    REQUESTS.labels(route="playlists_upsert").inc()
+    root = await library.music_root()
+    return playlists.upsert_playlist(root, slug, body.name, body.tracks)
+
+
+@app.delete("/api/playlists/{slug}")
+async def playlists_delete(slug: str, _user: auth.RequireUser) -> Any:
+    REQUESTS.labels(route="playlists_delete").inc()
+    root = await library.music_root()
+    result = playlists.delete_playlist(root, slug)
+    # If we fell back to all, tell the station.
+    try:
+        await station_client.post_json(
+            f"/playlist/activate?playlist={result['active']}"
+        )
+    except station_client.StationError:
+        pass
+    return result
+
+
+@app.post("/api/playlists/activate")
+async def playlists_activate(body: ActivatePlaylistBody, _user: auth.RequireUser) -> Any:
+    REQUESTS.labels(route="playlists_activate").inc()
+    root = await library.music_root()
+    result = playlists.set_active_local(root, body.playlist)
+    try:
+        await station_client.post_json(f"/playlist/activate?playlist={body.playlist}")
+    except station_client.StationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return result
 
 
 @app.get("/metrics")
@@ -217,6 +281,7 @@ if SPA_DIST.is_dir():
 
     @app.get("/dashboard")
     @app.get("/dashboard/library")
+    @app.get("/dashboard/playlists")
     async def spa_dashboard():
         return _spa_index()
 

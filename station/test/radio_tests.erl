@@ -75,6 +75,79 @@ display_title_test() ->
         ok = file:del_dir_r(Dir)
     end.
 
+playlists_resolve_test() ->
+    Root = os:getenv("TMPDIR", "/tmp"),
+    Dir = filename:join(Root, "radio-pl-" ++ integer_to_list(erlang:system_time(nanosecond))),
+    ok = file:make_dir(Dir),
+    try
+        application:set_env(radio, music_dir, Dir),
+        A = filename:join(Dir, "a.flac"),
+        B = filename:join(Dir, "b.flac"),
+        C = filename:join(Dir, "c.flac"),
+        Catalog = [A, B, C],
+        ok = radio_playlists:ensure_file(),
+        {ok, "all", Catalog} = radio_playlists:resolve("all", Catalog),
+        Doc = #{
+            <<"active">> => <<"chill">>,
+            <<"playlists">> => #{
+                <<"all">> => #{<<"name">> => <<"All tracks">>, <<"tracks">> => null},
+                <<"chill">> => #{
+                    <<"name">> => <<"Chill">>,
+                    <<"tracks">> => [
+                        unicode:characters_to_binary(B),
+                        unicode:characters_to_binary(A),
+                        <<"missing.flac">>
+                    ]
+                }
+            }
+        },
+        ok = file:write_file(filename:join(Dir, ".playlists.json"), json:encode(Doc)),
+        {ok, "chill", [B, A]} = radio_playlists:resolve(<<"chill">>, Catalog),
+        {error, unknown_playlist} = radio_playlists:resolve("nope", Catalog),
+        ok = radio_playlists:set_active("chill"),
+        ?assertEqual("chill", radio_playlists:active())
+    after
+        application:unset_env(radio, music_dir),
+        ok = file:del_dir_r(Dir)
+    end.
+
+zip_uri_and_members_test() ->
+    Root = os:getenv("TMPDIR", "/tmp"),
+    Dir = filename:join(Root, "radio-zip-" ++ integer_to_list(erlang:system_time(nanosecond))),
+    ok = file:make_dir(Dir),
+    try
+        Flac = filename:join(Dir, "track.flac"),
+        ok = write_flac(Flac, []),
+        {ok, FlacBin} = file:read_file(Flac),
+        Zip = filename:join(Dir, "album.zip"),
+        {ok, _} = zip:create(Zip, [
+            {"Album/01 Song.flac", FlacBin},
+            {"Album/cover.jpg", <<"not-audio">>},
+            {"__MACOSX/._01 Song.flac", FlacBin}
+        ]),
+        Members = radio_zip:list_audio_members(Zip),
+        ?assertEqual(["Album/01 Song.flac"], Members),
+        Uri = radio_zip:make_uri(Zip, "Album/01 Song.flac"),
+        ?assertEqual(true, radio_zip:is_uri(Uri)),
+        ?assertEqual({ok, filename:absname(Zip), "Album/01 Song.flac"}, radio_zip:parse_uri(Uri)),
+        ?assertEqual("01 Song", radio_zip:display_name(Uri)),
+        %% Zip titles must not materialize (keeps track transitions short).
+        ?assertEqual("01 Song", radio_meta:display_title(Uri)),
+        Cache = filename:join(Dir, "cache"),
+        true = os:putenv("RADIO_CACHE_DIR", Cache),
+        {ok, Local} = radio_zip:ensure_local(Uri),
+        ?assertEqual(true, filelib:is_regular(Local)),
+        ?assertEqual(true, lists:prefix(Cache, filename:absname(Local))),
+        ok = radio_zip:purge_cache(),
+        ?assertEqual(false, filelib:is_regular(Local)),
+        {ok, Local2} = radio_zip:ensure_local(Uri),
+        ok = radio_zip:cleanup(Uri),
+        ?assertEqual(false, filelib:is_regular(Local2))
+    after
+        _ = os:unsetenv("RADIO_CACHE_DIR"),
+        ok = file:del_dir_r(Dir)
+    end.
+
 write_flac(Path, Meta) ->
     Args = ["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
             "-i", "sine=frequency=440:duration=0.2", "-c:a", "flac"] ++ Meta ++ [Path],

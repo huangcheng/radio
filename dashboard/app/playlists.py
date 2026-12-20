@@ -1,0 +1,211 @@
+"""Named playlists stored as `{music_dir}/.playlists.json`."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException
+
+from .library import _safe_rel, _zip_archive_for_rel, list_tracks
+
+PLAYLISTS_FILE = ".playlists.json"
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def playlists_path(root: Path) -> Path:
+    return root / PLAYLISTS_FILE
+
+
+def _default_doc() -> dict[str, Any]:
+    return {
+        "active": "all",
+        "playlists": {
+            "all": {"name": "All tracks", "tracks": None},
+        },
+    }
+
+
+def load_doc(root: Path) -> dict[str, Any]:
+    path = playlists_path(root)
+    if not path.is_file():
+        doc = _default_doc()
+        save_doc(root, doc)
+        return doc
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=500, detail=f"invalid playlists file: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=500, detail="invalid playlists file")
+    playlists = raw.get("playlists")
+    if not isinstance(playlists, dict):
+        playlists = {}
+    if "all" not in playlists:
+        playlists["all"] = {"name": "All tracks", "tracks": None}
+    active = raw.get("active") or "all"
+    if active not in playlists:
+        active = "all"
+    return {"active": active, "playlists": playlists}
+
+
+def save_doc(root: Path, doc: dict[str, Any]) -> None:
+    path = playlists_path(root)
+    tmp = path.with_suffix(".json.tmp")
+    payload = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+    tmp.write_text(payload, encoding="utf-8")
+    tmp.replace(path)
+
+
+def validate_slug(slug: str, *, allow_all: bool = True) -> str:
+    slug = (slug or "").strip()
+    if not _SLUG_RE.match(slug):
+        raise HTTPException(
+            status_code=400,
+            detail="slug must be lowercase alphanumeric (plus _-) and start with a letter or digit",
+        )
+    if slug == "all" and not allow_all:
+        raise HTTPException(status_code=400, detail="cannot modify the built-in 'all' playlist that way")
+    return slug
+
+
+def library_path_to_ref(root: Path, rel: str) -> str:
+    """Convert dashboard library path to a station track ref."""
+    rel = rel.strip().lstrip("/")
+    archive = _zip_archive_for_rel(root, rel)
+    if archive is not None:
+        zip_rel = archive.relative_to(root).as_posix()
+        if rel == zip_rel:
+            raise HTTPException(status_code=400, detail="expected a zip member path, not the zip itself")
+        prefix = zip_rel + "/"
+        if not rel.startswith(prefix):
+            raise HTTPException(status_code=400, detail=f"invalid zip member path: {rel}")
+        member = rel[len(prefix) :]
+        if not member or ".." in Path(member).parts:
+            raise HTTPException(status_code=400, detail=f"invalid zip member path: {rel}")
+        return f"zip:{archive.resolve().as_posix()}!{member}"
+    dest = _safe_rel(root, rel)
+    if not dest.is_file():
+        raise HTTPException(status_code=400, detail=f"unknown track: {rel}")
+    return str(dest.resolve())
+
+
+def ref_to_library_path(root: Path, ref: str) -> str | None:
+    """Best-effort reverse of library_path_to_ref for API display."""
+    root_res = root.resolve()
+    if ref.startswith("zip:"):
+        rest = ref[4:]
+        if "!" not in rest:
+            return None
+        zip_path_s, member = rest.split("!", 1)
+        try:
+            zip_path = Path(zip_path_s).resolve()
+            rel_zip = zip_path.relative_to(root_res).as_posix()
+        except (ValueError, OSError):
+            return None
+        return f"{rel_zip}/{member}"
+    try:
+        path = Path(ref).resolve()
+        return path.relative_to(root_res).as_posix()
+    except (ValueError, OSError):
+        return None
+
+
+def known_library_paths(root: Path) -> set[str]:
+    return {t["path"] for t in list_tracks(root)}
+
+
+def validate_track_paths(root: Path, paths: list[str]) -> list[str]:
+    known = known_library_paths(root)
+    refs: list[str] = []
+    seen: set[str] = set()
+    for raw in paths:
+        if not isinstance(raw, str) or not raw.strip():
+            raise HTTPException(status_code=400, detail="empty track path")
+        rel = raw.strip().lstrip("/")
+        if rel not in known:
+            # Also accept already-absolute / zip refs that map back into known.
+            display = ref_to_library_path(root, rel)
+            if display is None or display not in known:
+                raise HTTPException(status_code=400, detail=f"unknown track: {raw}")
+            rel = display
+        ref = library_path_to_ref(root, rel)
+        if ref in seen:
+            continue
+        seen.add(ref)
+        refs.append(ref)
+    return refs
+
+
+def list_playlists(root: Path) -> dict[str, Any]:
+    doc = load_doc(root)
+    active = doc["active"]
+    items = []
+    for slug, defn in sorted(doc["playlists"].items(), key=lambda kv: kv[0]):
+        tracks = defn.get("tracks")
+        display_tracks: list[str] | None
+        if tracks is None:
+            display_tracks = None
+            count = None
+        else:
+            display_tracks = []
+            for ref in tracks:
+                if not isinstance(ref, str):
+                    continue
+                display = ref_to_library_path(root, ref) or ref
+                display_tracks.append(display)
+            count = len(display_tracks)
+        items.append(
+            {
+                "slug": slug,
+                "name": defn.get("name") or slug,
+                "tracks": display_tracks,
+                "track_count": count,
+                "active": slug == active,
+            }
+        )
+    return {"active": active, "playlists": items}
+
+
+def upsert_playlist(root: Path, slug: str, name: str, tracks: list[str] | None) -> dict[str, Any]:
+    slug = validate_slug(slug)
+    if slug == "all":
+        if tracks is not None:
+            raise HTTPException(status_code=400, detail="'all' playlist always uses the full library")
+        doc = load_doc(root)
+        doc["playlists"]["all"] = {"name": name.strip() or "All tracks", "tracks": None}
+        save_doc(root, doc)
+        return list_playlists(root)
+    if tracks is None:
+        raise HTTPException(status_code=400, detail="named playlists require a tracks array")
+    refs = validate_track_paths(root, tracks)
+    doc = load_doc(root)
+    doc["playlists"][slug] = {"name": name.strip() or slug, "tracks": refs}
+    save_doc(root, doc)
+    return list_playlists(root)
+
+
+def delete_playlist(root: Path, slug: str) -> dict[str, Any]:
+    slug = validate_slug(slug, allow_all=True)
+    if slug == "all":
+        raise HTTPException(status_code=400, detail="cannot delete the built-in 'all' playlist")
+    doc = load_doc(root)
+    if slug not in doc["playlists"]:
+        raise HTTPException(status_code=404, detail="playlist not found")
+    del doc["playlists"][slug]
+    if doc["active"] == slug:
+        doc["active"] = "all"
+    save_doc(root, doc)
+    return list_playlists(root)
+
+
+def set_active_local(root: Path, slug: str) -> dict[str, Any]:
+    slug = validate_slug(slug)
+    doc = load_doc(root)
+    if slug not in doc["playlists"]:
+        raise HTTPException(status_code=404, detail="playlist not found")
+    doc["active"] = slug
+    save_doc(root, doc)
+    return list_playlists(root)

@@ -3,6 +3,7 @@ import { Link, useRouterState } from "@tanstack/react-router"
 import {
   FolderOpen,
   LayoutDashboard,
+  ListMusic,
   LogOut,
   PanelLeft,
   Radio,
@@ -17,6 +18,7 @@ type Icon = ComponentType<SVGProps<SVGSVGElement>>
 const NAV: { to: string; label: string; icon: Icon; group: string; match?: "exact" | "prefix" }[] = [
   { to: "/dashboard", label: "Overview", icon: LayoutDashboard, group: "Station", match: "exact" },
   { to: "/dashboard/library", label: "Library", icon: FolderOpen, group: "Station", match: "prefix" },
+  { to: "/dashboard/playlists", label: "Playlists", icon: ListMusic, group: "Station", match: "prefix" },
   { to: "/", label: "Listen", icon: Radio, group: "Public", match: "exact" },
 ]
 

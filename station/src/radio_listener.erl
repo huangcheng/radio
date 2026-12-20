@@ -59,7 +59,9 @@ init([]) ->
         {reuseaddr, true},
         {ip, Ip},
         {backlog, 1024},
-        {send_timeout, 5000},
+        %% VLC and mobile players often pause reads briefly; 5s was closing
+        %% live streams on short stalls. 15s still sheds dead clients.
+        {send_timeout, 15000},
         {send_timeout_close, true}
     ],
     case gen_tcp:listen(Port, Opts) of
@@ -120,16 +122,37 @@ serve(Sock) ->
     Deadline = erlang:monotonic_time(millisecond) + ?REQUEST_TIMEOUT,
     case recv_request(Sock, <<>>, Deadline) of
         {ok, Method, Path, WantMeta} when Method =:= 'GET'; Method =:= 'HEAD' ->
-            case json_route(Path) of
-                status ->
-                    serve_json(Sock, Method, status_body());
-                config ->
-                    serve_json(Sock, Method, config_body());
+            case control_route(Path) of
+                skip ->
+                    send_error(Sock, Method, method_not_allowed_post);
+                activate ->
+                    send_error(Sock, Method, method_not_allowed_post);
                 false ->
-                    case radio_config:resolve_format(Path) of
-                        {ok, Format} -> serve_format(Sock, Method, Format, WantMeta);
-                        {error, Reason} -> send_error(Sock, Method, Reason)
+                    case json_route(Path) of
+                        status ->
+                            serve_json(Sock, Method, status_body());
+                        config ->
+                            serve_json(Sock, Method, config_body());
+                        playlists ->
+                            serve_json(Sock, Method, playlists_body());
+                        false ->
+                            case radio_config:resolve_format(Path) of
+                                {ok, Format} ->
+                                    maybe_activate_from_query(Sock, Method, Path, Format, WantMeta);
+                                {error, Reason} ->
+                                    send_error(Sock, Method, Reason)
+                            end
                     end
+            end;
+        {ok, 'POST', Path, _} ->
+            case control_route(Path) of
+                skip ->
+                    ok = radio_playlist:skip(),
+                    serve_json(Sock, 'POST', json:encode(#{<<"ok">> => true}));
+                activate ->
+                    serve_activate(Sock, Path);
+                false ->
+                    send_error(Sock, 'POST', method_not_allowed)
             end;
         {ok, Method, _, _} ->
             send_error(Sock, Method, method_not_allowed);
@@ -144,7 +167,63 @@ json_route(Path0) ->
     case Path of
         <<"/status">> -> status;
         <<"/config">> -> config;
+        <<"/playlists">> -> playlists;
         _ -> false
+    end.
+
+control_route(Path0) ->
+    {Path, _} = split_path_query(Path0),
+    case Path of
+        <<"/skip">> -> skip;
+        <<"/playlist/activate">> -> activate;
+        _ -> false
+    end.
+
+maybe_activate_from_query(Sock, Method, Path, Format, WantMeta) ->
+    case query_param(Path, <<"playlist">>) of
+        undefined ->
+            serve_format(Sock, Method, Format, WantMeta);
+        Slug ->
+            case radio_playlist:activate(Slug) of
+                ok ->
+                    serve_format(Sock, Method, Format, WantMeta);
+                {error, unknown_playlist} ->
+                    send_error(Sock, Method, unknown_playlist);
+                {error, Reason} ->
+                    send_error(Sock, Method, Reason)
+            end
+    end.
+
+serve_activate(Sock, Path) ->
+    case query_param(Path, <<"playlist">>) of
+        undefined ->
+            send_error(Sock, 'POST', missing_playlist);
+        Slug ->
+            case radio_playlist:activate(Slug) of
+                ok ->
+                    serve_json(Sock, 'POST', json:encode(#{
+                        <<"ok">> => true,
+                        <<"active_playlist">> => unicode:characters_to_binary(
+                            radio_playlist:active())
+                    }));
+                {error, unknown_playlist} ->
+                    send_error(Sock, 'POST', unknown_playlist);
+                {error, Reason} ->
+                    send_error(Sock, 'POST', Reason)
+            end
+    end.
+
+query_param(Path0, Key) ->
+    {_, Query} = split_path_query(Path0),
+    case uri_string:dissect_query(Query) of
+        Pairs when is_list(Pairs) ->
+            case proplists:get_value(Key, Pairs) of
+                undefined -> undefined;
+                <<>> -> undefined;
+                Value -> Value
+            end;
+        {error, _, _} ->
+            undefined
     end.
 
 split_path_query(Path) ->
@@ -176,7 +255,7 @@ config_body() ->
     }).
 
 status_body() ->
-    Library = radio_library:tracks(),
+    Library = radio_playlist:tracks(),
     {Now, CurrentPath} = case radio_playlist:now_playing() of
         {ok, Path, Title} -> {track_object(Path, Title), Path};
         idle -> {null, undefined}
@@ -200,13 +279,20 @@ status_body() ->
         <<"stream_url">> => unicode:characters_to_binary(radio_config:stream_url()),
         <<"now_playing">> => Now,
         <<"current_index">> => CurrentIndex,
+        <<"active_playlist">> => unicode:characters_to_binary(radio_playlist:active()),
         <<"playlist">> => Playlist,
         <<"queue">> => Queue,
         <<"listeners">> => Listeners
     }).
 
+playlists_body() ->
+    json:encode(#{
+        <<"active">> => unicode:characters_to_binary(radio_playlist:active()),
+        <<"playlists">> => radio_playlists:list()
+    }).
+
 filename_title(Path) ->
-    filename:rootname(filename:basename(Path)).
+    radio_zip:display_name(Path).
 
 index_of(Path, Library) ->
     index_of(Path, Library, 0).
@@ -219,8 +305,12 @@ index_of(Path, [_ | Rest], Index) ->
     index_of(Path, Rest, Index + 1).
 
 track_object(Path, Title) ->
+    File = case radio_zip:parse_uri(Path) of
+        {ok, _Zip, Member} -> filename:basename(Member);
+        error -> filename:basename(Path)
+    end,
     #{
-        <<"file">> => unicode:characters_to_binary(filename:basename(Path)),
+        <<"file">> => unicode:characters_to_binary(File),
         <<"title">> => unicode:characters_to_binary(Title)
     }.
 
@@ -298,6 +388,7 @@ send_error(Sock, Method, Reason) ->
     {Status, Body} = error_response(Reason),
     Allow = case Reason of
         method_not_allowed -> "Allow: GET, HEAD\r\n";
+        method_not_allowed_post -> "Allow: POST\r\n";
         _ -> []
     end,
     gen_tcp:send(Sock, [
@@ -314,9 +405,15 @@ error_response(unknown_format) ->
     Names = [atom_to_list(F) || F <- radio_config:formats()],
     {"400 Bad Request", ["Unknown or disabled format. Use ?format=", lists:join("|", Names), "\n"]};
 error_response(unknown_path) ->
-    {"404 Not Found", "Try /stream, /status, or /config\n"};
+    {"404 Not Found", "Try /stream, /status, /config, /playlists, or POST /skip\n"};
+error_response(unknown_playlist) ->
+    {"400 Bad Request", "Unknown playlist. Use GET /playlists for slugs.\n"};
+error_response(missing_playlist) ->
+    {"400 Bad Request", "Missing playlist query parameter.\n"};
 error_response(method_not_allowed) ->
     {"405 Method Not Allowed", "Use GET or HEAD.\n"};
+error_response(method_not_allowed_post) ->
+    {"405 Method Not Allowed", "Use POST.\n"};
 error_response(request_too_large) ->
     {"431 Request Header Fields Too Large", "Request headers too large.\n"};
 error_response(timeout) ->

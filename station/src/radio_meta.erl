@@ -5,13 +5,26 @@
 %%%-------------------------------------------------------------------
 -module(radio_meta).
 
--export([display_title/1]).
+-export([display_title/1, title_from_file/2]).
 
 -define(PROBE_MS, 5000).
 
 -spec display_title(file:filename_all()) -> string().
-display_title(Path) ->
-    Fallback = fallback_title(Path),
+display_title(Ref) ->
+    Fallback = fallback_title(Ref),
+    case radio_zip:is_uri(Ref) of
+        true ->
+            %% Do not materialize here — that stalls the playlist between
+            %% tracks. Decoder/prefetch owns the cache file; member basename
+            %% is a good ICY title for zip-backed albums.
+            Fallback;
+        false ->
+            title_from_file(Ref, Fallback)
+    end.
+
+%% @doc Probe tags from an already-local path (loose file or cache hit).
+-spec title_from_file(file:filename_all(), string()) -> string().
+title_from_file(Path, Fallback) ->
     case probe_tags(Path) of
         {ok, Artist, Title} ->
             format_title(Artist, Title, Fallback);
@@ -19,8 +32,8 @@ display_title(Path) ->
             Fallback
     end.
 
-fallback_title(Path) ->
-    to_string(filename:rootname(filename:basename(Path))).
+fallback_title(Ref) ->
+    radio_zip:display_name(Ref).
 
 format_title(Artist, Title, Fallback) ->
     case {trim(Artist), trim(Title)} of

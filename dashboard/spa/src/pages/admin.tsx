@@ -7,12 +7,14 @@ import {
   getHealthz,
   getMe,
   logout,
+  skipTrack,
   type FullConfigPayload,
   type FullStatusPayload,
   type HealthzPayload,
   type MePayload,
 } from "@/api"
 import { AdminShell } from "@/components/admin-shell"
+import { Button } from "@/components/ui/button"
 
 export function AdminPage() {
   const nav = useNavigate()
@@ -21,6 +23,8 @@ export function AdminPage() {
   const [health, setHealth] = useState<HealthzPayload | null>(null)
   const [config, setConfig] = useState<FullConfigPayload | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [skipping, setSkipping] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -49,6 +53,28 @@ export function AdminPage() {
     }
   }, [nav])
 
+  async function refreshStatus() {
+    const s = await getFullStatus()
+    setStatus(s)
+  }
+
+  async function onSkip() {
+    setSkipping(true)
+    setMessage(null)
+    setError(null)
+    try {
+      await skipTrack()
+      // Decoder teardown is async; brief pause before refresh.
+      await new Promise((r) => setTimeout(r, 400))
+      await refreshStatus()
+      setMessage("Skipped to next track.")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "skip failed")
+    } finally {
+      setSkipping(false)
+    }
+  }
+
   async function onLogout() {
     try {
       await logout()
@@ -67,15 +93,27 @@ export function AdminPage() {
 
   const listeners = status?.listeners || {}
   const listenerTotal = Object.values(listeners).reduce((a, b) => a + b, 0)
+  const canSkip = Boolean(status?.now_playing)
 
   return (
     <AdminShell
       title="Overview"
-      description="Station health and configuration for operators. File management comes later."
+      description="Station health, now playing, and playlist control."
       username={me.username}
       onLogout={onLogout}
     >
-      <div className="grid gap-4 md:grid-cols-3">
+      {error ? (
+        <p className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          {error}
+        </p>
+      ) : null}
+      {message ? (
+        <p className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-muted-foreground">
+          {message}
+        </p>
+      ) : null}
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Stat
           label="Station"
           value={health?.station === "up" ? "Up" : "Down"}
@@ -86,8 +124,27 @@ export function AdminPage() {
           value={status?.now_playing?.title || "Idle"}
           hint={status?.now_playing?.file}
         />
+        <Stat
+          label="Active playlist"
+          value={status?.active_playlist || "all"}
+          hint={`${status?.playlist?.length ?? 0} tracks in rotation`}
+        />
         <Stat label="Listeners" value={String(listenerTotal)} hint="All formats" />
       </div>
+
+      <section className="rounded-xl border border-border bg-card p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[17px] font-medium">Playback</h2>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Skip ends the current decoder and starts the next queued track.
+            </p>
+          </div>
+          <Button type="button" onClick={() => void onSkip()} disabled={!canSkip || skipping}>
+            {skipping ? "Skipping…" : "Skip track"}
+          </Button>
+        </div>
+      </section>
 
       <section className="rounded-xl border border-border bg-card p-5">
         <h2 className="text-[17px] font-medium">Station config</h2>

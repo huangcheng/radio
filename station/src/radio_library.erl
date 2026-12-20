@@ -1,5 +1,6 @@
 %%%-------------------------------------------------------------------
 %% @doc Polls a music directory and keeps a sorted track list.
+%% Loose audio files and audio members inside .zip albums are included.
 %% @end
 %%%-------------------------------------------------------------------
 -module(radio_library).
@@ -100,8 +101,25 @@ scan_dir(Dir) ->
     end.
 
 collect(Path, Acc) ->
-    Ext = string:lowercase(filename:extension(Path)),
-    case lists:member(Ext, ?EXTENSIONS) of
-        true -> [filename:absname(Path) | Acc];
-        false -> Acc
+    case is_cache_path(Path) of
+        true ->
+            Acc;
+        false ->
+            Ext = string:lowercase(filename:extension(Path)),
+            case Ext of
+                ".zip" ->
+                    Abs = filename:absname(Path),
+                    Members = radio_zip:list_audio_members(Abs),
+                    [radio_zip:make_uri(Abs, Member) || Member <- Members] ++ Acc;
+                _ ->
+                    case lists:member(Ext, ?EXTENSIONS) of
+                        true -> [filename:absname(Path) | Acc];
+                        false -> Acc
+                    end
+            end
     end.
+
+is_cache_path(Path) ->
+    Abs = filename:absname(Path),
+    string:find(Abs, "/.cache/") =/= nomatch orelse
+        filename:basename(filename:dirname(Abs)) =:= ".cache".

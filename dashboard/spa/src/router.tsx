@@ -12,6 +12,7 @@ import { AdminPage } from "@/pages/admin"
 import { LibraryPage } from "@/pages/library"
 import { ListenPage } from "@/pages/listen"
 import { LoginPage } from "@/pages/login"
+import { PlaylistsPage } from "@/pages/playlists"
 
 const rootRoute = createRootRoute({
   component: () => (
@@ -55,7 +56,20 @@ const libraryRoute = createRoute({
   beforeLoad: requireAuth,
 })
 
-const routeTree = rootRoute.addChildren([indexRoute, loginRoute, adminRoute, libraryRoute])
+const playlistsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/dashboard/playlists",
+  component: PlaylistsPage,
+  beforeLoad: requireAuth,
+})
+
+const routeTree = rootRoute.addChildren([
+  indexRoute,
+  loginRoute,
+  adminRoute,
+  libraryRoute,
+  playlistsRoute,
+])
 
 export const router = createRouter({ routeTree })
 

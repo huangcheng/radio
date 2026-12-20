@@ -130,9 +130,11 @@ export function LibraryPage() {
     setMessage(null)
     try {
       let uploaded = 0
+      let zipAlbums = 0
       for (const file of zips) {
         const result = await uploadLibraryFile(file)
         uploaded += "count" in result ? result.count : 1
+        zipAlbums += 1
       }
       for (const file of nested) {
         await uploadLibraryFile(file, relativePathOf(file))
@@ -145,9 +147,11 @@ export function LibraryPage() {
       await refresh()
       const skipped = all.length - actionable
       const base =
-        uploaded === 1
-          ? "Uploaded 1 track. Station rescans within a few seconds."
-          : `Uploaded ${uploaded} tracks. Station rescans within a few seconds.`
+        zipAlbums > 0
+          ? `Stored ${zipAlbums} album zip${zipAlbums === 1 ? "" : "s"} (${uploaded} tracks). Kept as zip — station rescans within a few seconds.`
+          : uploaded === 1
+            ? "Uploaded 1 track. Station rescans within a few seconds."
+            : `Uploaded ${uploaded} tracks. Station rescans within a few seconds.`
       setMessage(skipped > 0 ? `${base} Skipped ${skipped} non-audio.` : base)
     } catch (err) {
       setError(err instanceof Error ? err.message : "upload failed")
@@ -187,15 +191,19 @@ export function LibraryPage() {
     void uploadFiles(e.dataTransfer.files)
   }
 
-  async function onDelete(path: string) {
-    if (!window.confirm(`Delete ${path}?`)) return
+  async function onDelete(track: LibraryTrack) {
+    const fromZip = track.source === "zip" || Boolean(track.zip)
+    const label = fromZip
+      ? `Remove album zip ${track.zip || track.path}? This deletes the whole archive.`
+      : `Delete ${track.path}?`
+    if (!window.confirm(label)) return
     setBusy(true)
     setError(null)
     setMessage(null)
     try {
-      await deleteLibraryFile(path)
+      await deleteLibraryFile(track.path)
       await refresh()
-      setMessage(`Deleted ${path}`)
+      setMessage(fromZip ? `Removed album zip ${track.zip || track.path}` : `Deleted ${track.path}`)
     } catch (err) {
       setError(err instanceof Error ? err.message : "delete failed")
     } finally {
@@ -214,7 +222,7 @@ export function LibraryPage() {
   return (
     <AdminShell
       title="Library"
-      description="Drop audio, a zip, or an album folder. Changes appear after the next library scan."
+      description="Drop audio, a zip album, or a folder. Zips stay packed; the station plays members from the archive."
       username={me.username}
       onLogout={onLogout}
     >
@@ -318,7 +326,7 @@ export function LibraryPage() {
                     size="icon"
                     disabled={busy}
                     aria-label={`Delete ${t.name}`}
-                    onClick={() => void onDelete(t.path)}
+                    onClick={() => void onDelete(t)}
                   >
                     <Trash2 className="size-4 text-destructive" />
                   </Button>

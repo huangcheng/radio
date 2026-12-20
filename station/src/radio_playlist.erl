@@ -1,5 +1,6 @@
 %%%-------------------------------------------------------------------
 %% @doc Playlist queue: play head-to-tail; newly scanned files append.
+%% Active named playlist (from `.playlists.json`) filters/orders the catalog.
 %% @end
 %%%-------------------------------------------------------------------
 -module(radio_playlist).
@@ -7,9 +8,18 @@
 -behaviour(gen_server).
 
 %% Supervisor and shell entry points.
--ignore_xref([start_link/0, skip/0, queue/0]).
+-ignore_xref([start_link/0, skip/0, queue/0, activate/1, active/0, tracks/0]).
 
--export([start_link/0, library_updated/1, skip/0, now_playing/0, queue/0]).
+-export([
+    start_link/0,
+    library_updated/1,
+    skip/0,
+    now_playing/0,
+    queue/0,
+    tracks/0,
+    activate/1,
+    active/0
+]).
 -export([
     init/1,
     handle_call/3,
@@ -24,8 +34,11 @@
 -record(state, {
     %% Upcoming tracks (head plays next)
     queue = [] :: [file:filename_all()],
-    %% Last known library snapshot (for append / drop diffs)
+    %% Full library scan from radio_library
+    catalog = [] :: [file:filename_all()],
+    %% Resolved active playlist tracks (rotation source)
     library = [] :: [file:filename_all()],
+    active = "all" :: string(),
     current :: undefined | file:filename_all(),
     current_title :: undefined | string(),
     decoder :: pid() | undefined,
@@ -52,22 +65,89 @@ now_playing() ->
 queue() ->
     gen_server:call(?SERVER, queue).
 
+%% @doc Resolved tracks for the active playlist (rotation source).
+-spec tracks() -> [file:filename_all()].
+tracks() ->
+    gen_server:call(?SERVER, tracks).
+
+-spec active() -> string().
+active() ->
+    gen_server:call(?SERVER, active).
+
+%% @doc Switch active playlist immediately (skips current track).
+-spec activate(string() | binary()) -> ok | {error, unknown_playlist}.
+activate(Slug) ->
+    gen_server:call(?SERVER, {activate, Slug}).
+
 init([]) ->
     process_flag(trap_exit, true),
+    {Active, _} = radio_playlists:load(),
     radio_library:publish(),
-    {ok, #state{}}.
+    {ok, #state{active = Active}}.
 
 handle_call(now_playing, _From, #state{current = undefined} = State) ->
     {reply, idle, State};
 handle_call(now_playing, _From, State) ->
     {reply, {ok, State#state.current, State#state.current_title}, State};
 handle_call(queue, _From, State) ->
-    {reply, State#state.queue, State}.
+    {reply, State#state.queue, State};
+handle_call(tracks, _From, State) ->
+    {reply, State#state.library, State};
+handle_call(active, _From, State) ->
+    {reply, State#state.active, State};
+handle_call({activate, Slug0}, _From, State) ->
+    Slug = to_list(Slug0),
+    case radio_playlists:resolve(Slug, State#state.catalog) of
+        {error, unknown_playlist} = Err ->
+            {reply, Err, State};
+        {ok, Slug, Library} ->
+            %% Durable active flag is owned by the dashboard when music_dir is :ro.
+            _ = radio_playlists:set_active(Slug),
+            Next = cancel_retry(State#state{
+                active = Slug,
+                library = Library,
+                queue = Library,
+                failures = 0
+            }),
+            case Next#state.decoder of
+                Pid when is_pid(Pid) ->
+                    exit(Pid, shutdown),
+                    {reply, ok, Next};
+                undefined ->
+                    {reply, ok, maybe_start(Next)}
+            end
+    end.
 
-handle_cast({library_updated, Library}, #state{library = Library} = State) ->
-    {noreply, State};
-handle_cast({library_updated, Library}, State) ->
-    Updated = apply_library(cancel_retry(State), Library),
+handle_cast({library_updated, Catalog}, #state{catalog = Catalog, library = Library} = State) ->
+    %% Catalog unchanged; still re-resolve in case .playlists.json changed.
+    case resolve_active(State#state.active, Catalog) of
+        {ok, Active, Library} ->
+            {noreply, State#state{active = Active}};
+        {ok, Active, NewLibrary} ->
+            Updated = apply_library(cancel_retry(State#state{
+                catalog = Catalog,
+                active = Active
+            }), NewLibrary),
+            {noreply, maybe_start(Updated#state{failures = 0})};
+        {error, _} ->
+            {ok, Active, NewLibrary} = resolve_active("all", Catalog),
+            Updated = apply_library(cancel_retry(State#state{
+                catalog = Catalog,
+                active = Active
+            }), NewLibrary),
+            {noreply, maybe_start(Updated#state{failures = 0})}
+    end;
+handle_cast({library_updated, Catalog}, State) ->
+    {Active, Library} = case resolve_active(State#state.active, Catalog) of
+        {ok, A, L} -> {A, L};
+        {error, _} ->
+            {ok, A, L} = resolve_active("all", Catalog),
+            {A, L}
+    end,
+    Updated = apply_library(cancel_retry(State#state{
+        catalog = Catalog,
+        active = Active
+    }), Library),
     {noreply, maybe_start(Updated#state{failures = 0})};
 handle_cast(skip, #state{decoder = undefined} = State) ->
     {noreply, maybe_start(cancel_retry(State))};
@@ -102,9 +182,11 @@ code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 %% ------------------------------------------------------------------
-%% Library diff: drop missing from queue, append brand-new paths at end.
-%% ------------------------------------------------------------------
 
+resolve_active(Slug, Catalog) ->
+    radio_playlists:resolve(Slug, Catalog).
+
+%% Library diff: drop missing from queue, append brand-new paths at end.
 apply_library(State, Library) ->
     Old = maps:from_keys(State#state.library, true),
     New = maps:from_keys(Library, true),
@@ -123,7 +205,12 @@ maybe_start(#state{queue = [], library = Library} = State) ->
 maybe_start(#state{queue = [Path | Rest]} = State) ->
     Title = radio_meta:display_title(Path),
     Decoder = radio_decoder:start_link(Path, Title),
-    logger:info("playlist: playing ~ts (queue_len=~B)", [Title, length(Rest)]),
+    case Rest of
+        [Next | _] -> radio_zip:prefetch(Next);
+        [] -> ok
+    end,
+    logger:info("playlist: playing ~ts (queue_len=~B active=~ts)",
+                [Title, length(Rest), State#state.active]),
     State#state{queue = Rest, current = Path, current_title = Title, decoder = Decoder}.
 
 retry(#state{library = []} = State) ->
@@ -145,3 +232,8 @@ cancel_retry(#state{retry = undefined} = State) ->
 cancel_retry(#state{retry = Ref} = State) ->
     erlang:cancel_timer(Ref),
     State#state{retry = undefined}.
+
+to_list(Bin) when is_binary(Bin) ->
+    unicode:characters_to_list(Bin);
+to_list(List) when is_list(List) ->
+    List.

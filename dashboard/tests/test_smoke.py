@@ -3,16 +3,20 @@
 import io
 import zipfile
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import HTTPException, UploadFile
 
 from app.library import (
     _safe_rel,
+    delete_track,
     list_tracks,
     save_relative_upload,
     save_zip_upload,
 )
+from app.main import skip_track
+from app import playlists as playlists_mod
 from app.station import redact_config, redact_status
 
 
@@ -44,6 +48,52 @@ def test_redact_config_drops_music_dir():
     assert public["station_name"] == "Radio"
     assert public["formats"] == ["mp3", "aac"]
     assert public["bitrate_kbps"] == 192
+
+
+@pytest.mark.asyncio
+async def test_skip_track_proxies_station_post():
+    with patch("app.main.station_client.post_json", new_callable=AsyncMock) as mock_post:
+        mock_post.return_value = {"ok": True}
+        result = await skip_track(_user={"id": 1, "username": "admin"})
+    assert result == {"ok": True}
+    mock_post.assert_awaited_once_with("/skip")
+
+
+def test_playlists_crud_and_refs(tmp_path: Path):
+    root = tmp_path / "music"
+    root.mkdir()
+    (root / "a.flac").write_bytes(b"a")
+    (root / "b.flac").write_bytes(b"b")
+    data = _make_zip({"Album/01.flac": b"z"})
+    (root / "album.zip").write_bytes(data)
+
+    listed = playlists_mod.list_playlists(root)
+    assert listed["active"] == "all"
+    assert any(p["slug"] == "all" for p in listed["playlists"])
+
+    out = playlists_mod.upsert_playlist(
+        root, "chill", "Chill", ["b.flac", "a.flac", "album.zip/Album/01.flac"]
+    )
+    chill = next(p for p in out["playlists"] if p["slug"] == "chill")
+    assert chill["tracks"] == ["b.flac", "a.flac", "album.zip/Album/01.flac"]
+    assert chill["track_count"] == 3
+
+    with pytest.raises(HTTPException) as unknown:
+        playlists_mod.upsert_playlist(root, "bad", "Bad", ["missing.flac"])
+    assert unknown.value.status_code == 400
+
+    playlists_mod.set_active_local(root, "chill")
+    assert playlists_mod.load_doc(root)["active"] == "chill"
+
+    playlists_mod.delete_playlist(root, "chill")
+    doc = playlists_mod.load_doc(root)
+    assert "chill" not in doc["playlists"]
+    assert doc["active"] == "all"
+
+    ref = playlists_mod.library_path_to_ref(root, "album.zip/Album/01.flac")
+    assert ref.startswith("zip:")
+    assert ref.endswith("!Album/01.flac")
+    assert playlists_mod.ref_to_library_path(root, ref) == "album.zip/Album/01.flac"
 
 
 def test_redact_status_drops_music_metadata():
@@ -86,7 +136,7 @@ def test_list_tracks_filters_audio(tmp_path: Path):
     assert [t["path"] for t in tracks] == ["song.flac"]
 
 
-async def test_zip_extracts_nested_audio_skips_non_audio(tmp_path: Path):
+async def test_zip_stored_intact_lists_audio_members(tmp_path: Path):
     root = tmp_path / "music"
     root.mkdir()
     data = _make_zip(
@@ -99,10 +149,15 @@ async def test_zip_extracts_nested_audio_skips_non_audio(tmp_path: Path):
     )
     result = await save_zip_upload(root, _upload("album.zip", data))
     assert result["count"] == 1
-    assert result["tracks"][0]["path"] == "Album Name/01.flac"
-    assert (root / "Album Name" / "01.flac").read_bytes() == b"track-one"
-    assert not (root / "Album Name" / "cover.jpg").exists()
-    assert not (root / "__MACOSX").exists()
+    assert result["zip"] == "album.zip"
+    assert result["tracks"][0]["path"] == "album.zip/Album Name/01.flac"
+    assert result["tracks"][0]["source"] == "zip"
+    assert (root / "album.zip").is_file()
+    assert (root / "album.zip").read_bytes() == data
+    assert not (root / "Album Name").exists()
+    listed = list_tracks(root)
+    assert [t["path"] for t in listed] == ["album.zip/Album Name/01.flac"]
+    assert listed[0]["source"] == "zip"
 
 
 async def test_zip_slip_rejected(tmp_path: Path):
@@ -112,21 +167,29 @@ async def test_zip_slip_rejected(tmp_path: Path):
     with pytest.raises(HTTPException) as exc:
         await save_zip_upload(root, _upload("evil.zip", data))
     assert exc.value.status_code == 400
+    assert not (root / "evil.zip").exists()
     assert not (tmp_path / "escape.flac").exists()
 
 
 async def test_zip_conflict_returns_409(tmp_path: Path):
     root = tmp_path / "music"
     root.mkdir()
-    album = root / "Album"
-    album.mkdir()
-    (album / "a.flac").write_bytes(b"existing")
-    data = _make_zip({"Album/a.flac": b"new", "Album/b.flac": b"other"})
+    (root / "album.zip").write_bytes(b"existing-zip")
+    data = _make_zip({"Album/a.flac": b"new"})
     with pytest.raises(HTTPException) as exc:
         await save_zip_upload(root, _upload("album.zip", data))
     assert exc.value.status_code == 409
-    assert "Album/a.flac" in str(exc.value.detail)
-    assert not (album / "b.flac").exists()
+    assert "album.zip" in str(exc.value.detail)
+
+
+async def test_delete_zip_member_removes_archive(tmp_path: Path):
+    root = tmp_path / "music"
+    root.mkdir()
+    data = _make_zip({"Album/a.flac": b"a", "Album/b.flac": b"b"})
+    await save_zip_upload(root, _upload("album.zip", data))
+    delete_track(root, "album.zip/Album/a.flac")
+    assert not (root / "album.zip").exists()
+    assert list_tracks(root) == []
 
 
 async def test_relative_upload_creates_nested(tmp_path: Path):

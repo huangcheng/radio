@@ -25,6 +25,8 @@ stop(_State) ->
 start_station(Dir) ->
     case filelib:ensure_path(Dir) of
         ok ->
+            ok = radio_zip:purge_cache(),
+            ok = radio_playlists:ensure_file(),
             case radio_sup:start_link() of
                 {ok, _} = Started ->
                     logger:info("radio music_dir=~ts stream=~ts", [Dir, radio_config:stream_url()]),
