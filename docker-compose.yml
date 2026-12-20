@@ -33,9 +33,9 @@ services:
     environment:
       RADIO_STATION_URL: http://station:8000
       DATABASE_URL: postgresql://radio:radio@postgres:5432/radio
-      RADIO_SESSION_SECRET: change-me-in-production
-      RADIO_ADMIN_USER: admin
-      RADIO_ADMIN_PASSWORD: change-me
+      RADIO_SESSION_SECRET: ${RADIO_SESSION_SECRET:?set RADIO_SESSION_SECRET (openssl rand -hex 32)}
+      RADIO_ADMIN_USER: ${RADIO_ADMIN_USER:-admin}
+      RADIO_ADMIN_PASSWORD: ${RADIO_ADMIN_PASSWORD:-}
       RADIO_COOKIE_SECURE: "false"
     depends_on:
       - postgres

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets
 import time
 from typing import Annotated
 
@@ -16,6 +17,9 @@ from .config import settings
 
 logger = logging.getLogger("radio.dashboard.auth")
 _hasher = PasswordHasher()
+
+# Well-known bootstrap passwords that must never become real credentials.
+PLACEHOLDER_PASSWORDS = frozenset({"change-me", "admin", "password", "changeme"})
 
 
 def hash_password(password: str) -> str:
@@ -64,18 +68,37 @@ def clear_session_cookie(response: Response) -> None:
 
 
 async def bootstrap_admin() -> None:
-    """Create the first operator from env when the users table is empty."""
-    if not settings.admin_user or not settings.admin_password:
-        return
+    """Create the first operator when the users table is empty.
+
+    Env credentials are used when set to a non-placeholder password;
+    otherwise a random password is generated and logged exactly once.
+    """
     count = await database.fetchval("SELECT COUNT(*) FROM users")
     if count and count > 0:
         return
+    username = settings.admin_user or "admin"
+    password = settings.admin_password
+    if password and password in PLACEHOLDER_PASSWORDS:
+        logger.error(
+            "refusing to bootstrap admin with a placeholder password; "
+            "set RADIO_ADMIN_PASSWORD to a strong value or leave it empty "
+            "to generate one"
+        )
+        return
+    if not password:
+        password = secrets.token_urlsafe(18)
+        logger.warning(
+            "generated initial admin password for %r: %s "
+            "(change it after first login)",
+            username,
+            password,
+        )
     await database.execute(
         "INSERT INTO users (username, password_hash) VALUES ($1, $2)",
-        settings.admin_user,
-        hash_password(settings.admin_password),
+        username,
+        hash_password(password),
     )
-    logger.info("bootstrapped admin user %r", settings.admin_user)
+    logger.info("bootstrapped admin user %r", username)
 
 
 async def get_user_by_username(username: str):
