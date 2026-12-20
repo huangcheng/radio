@@ -121,7 +121,7 @@ accept(Listen, Parent) ->
 serve(Sock) ->
     Deadline = erlang:monotonic_time(millisecond) + ?REQUEST_TIMEOUT,
     case recv_request(Sock, <<>>, Deadline) of
-        {ok, Method, Path, WantMeta} when Method =:= 'GET'; Method =:= 'HEAD' ->
+        {ok, Method, Path, WantMeta, Control} when Method =:= 'GET'; Method =:= 'HEAD' ->
             case control_route(Path) of
                 skip ->
                     send_error(Sock, Method, method_not_allowed_post);
@@ -138,28 +138,48 @@ serve(Sock) ->
                         false ->
                             case radio_config:resolve_format(Path) of
                                 {ok, Format} ->
-                                    maybe_activate_from_query(Sock, Method, Path, Format, WantMeta);
+                                    serve_format(Sock, Method, Format, WantMeta);
                                 {error, Reason} ->
                                     send_error(Sock, Method, Reason)
                             end
                     end
             end;
-        {ok, 'POST', Path, _} ->
+        {ok, 'POST', Path, _, Control} ->
             case control_route(Path) of
                 skip ->
-                    ok = radio_playlist:skip(),
-                    serve_json(Sock, 'POST', json:encode(#{<<"ok">> => true}));
+                    case control_auth(Control) of
+                        ok ->
+                            ok = radio_playlist:skip(),
+                            serve_json(Sock, 'POST', json:encode(#{<<"ok">> => true}));
+                        Denied ->
+                            send_error(Sock, 'POST', Denied)
+                    end;
                 activate ->
-                    serve_activate(Sock, Path);
+                    case control_auth(Control) of
+                        ok -> serve_activate(Sock, Path);
+                        Denied -> send_error(Sock, 'POST', Denied)
+                    end;
                 false ->
                     send_error(Sock, 'POST', method_not_allowed)
             end;
-        {ok, Method, _, _} ->
+        {ok, Method, _, _, _} ->
             send_error(Sock, Method, method_not_allowed);
         {error, closed} ->
             ok;
         {error, Reason} ->
             send_error(Sock, undefined, Reason)
+    end.
+
+%% Control POSTs need the shared token; a custom header also blocks
+%% cross-site browser requests (no CORS on this listener).
+control_auth(Presented) ->
+    case radio_config:control_token() of
+        undefined ->
+            control_disabled;
+        Expected when is_list(Presented), Presented =:= Expected ->
+            ok;
+        _ ->
+            forbidden
     end.
 
 json_route(Path0) ->
@@ -177,21 +197,6 @@ control_route(Path0) ->
         <<"/skip">> -> skip;
         <<"/playlist/activate">> -> activate;
         _ -> false
-    end.
-
-maybe_activate_from_query(Sock, Method, Path, Format, WantMeta) ->
-    case query_param(Path, <<"playlist">>) of
-        undefined ->
-            serve_format(Sock, Method, Format, WantMeta);
-        Slug ->
-            case radio_playlist:activate(Slug) of
-                ok ->
-                    serve_format(Sock, Method, Format, WantMeta);
-                {error, unknown_playlist} ->
-                    send_error(Sock, Method, unknown_playlist);
-                {error, Reason} ->
-                    send_error(Sock, Method, Reason)
-            end
     end.
 
 serve_activate(Sock, Path) ->
@@ -399,6 +404,10 @@ send_error(Sock, Method, Reason) ->
         case Method of 'HEAD' -> []; _ -> Body end
     ]).
 
+error_response(control_disabled) ->
+    {"503 Service Unavailable", "Control routes disabled: set RADIO_CONTROL_TOKEN.\n"};
+error_response(forbidden) ->
+    {"403 Forbidden", "Missing or invalid X-Radio-Control token.\n"};
 error_response(unsupported_format) ->
     {"501 Not Implemented", "FFmpeg has no APE encoder. Try FLAC for lossless audio.\n"};
 error_response(unknown_format) ->
@@ -443,19 +452,23 @@ recv_request(Sock, Acc, Deadline) ->
 parse_request(HeaderBin) ->
     case erlang:decode_packet(http_bin, HeaderBin, []) of
         {ok, {http_request, Method, {abs_path, Path}, {1, Minor}}, Rest} when Minor =< 1 ->
-            parse_headers(Rest, Method, Path, false);
+            parse_headers(Rest, Method, Path, false, undefined);
         _ ->
             {error, bad_request}
     end.
 
-parse_headers(Bin, Method, Path, WantMeta) ->
+parse_headers(Bin, Method, Path, WantMeta, Control) ->
     case erlang:decode_packet(httph_bin, Bin, []) of
         {ok, http_eoh, _} ->
-            {ok, Method, Path, WantMeta};
+            {ok, Method, Path, WantMeta, Control};
         {ok, {http_header, _, <<"Icy-Metadata">>, _, Value}, Rest} ->
-            parse_headers(Rest, Method, Path, string:trim(binary_to_list(Value)) =:= "1");
+            parse_headers(Rest, Method, Path,
+                          string:trim(binary_to_list(Value)) =:= "1", Control);
+        {ok, {http_header, _, <<"X-Radio-Control">>, _, Value}, Rest} ->
+            parse_headers(Rest, Method, Path, WantMeta,
+                          string:trim(binary_to_list(Value)));
         {ok, {http_header, _, _, _, _}, Rest} ->
-            parse_headers(Rest, Method, Path, WantMeta);
+            parse_headers(Rest, Method, Path, WantMeta, Control);
         _ ->
             {error, bad_request}
     end.

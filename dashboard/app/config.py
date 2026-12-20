@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     cookie_name: str = Field(default="radio_session", alias="RADIO_COOKIE_NAME")
     cookie_secure: bool = Field(default=True, alias="RADIO_COOKIE_SECURE")
     station_timeout_sec: float = Field(default=3.0, alias="RADIO_STATION_TIMEOUT_SEC")
+    control_token: str = Field(default="", alias="RADIO_CONTROL_TOKEN")
 
 
 @lru_cache

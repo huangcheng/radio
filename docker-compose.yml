@@ -19,6 +19,7 @@ services:
     environment:
       RADIO_MUSIC_DIR: /var/lib/radio/music
       RADIO_LISTEN_PORT: "8000"
+      RADIO_CONTROL_TOKEN: ${RADIO_CONTROL_TOKEN:?set RADIO_CONTROL_TOKEN (openssl rand -hex 16)}
       ERL_EPMD_ADDRESS: 127.0.0.1
     volumes:
       - radio-music:/var/lib/radio/music:ro
@@ -36,6 +37,7 @@ services:
       RADIO_SESSION_SECRET: ${RADIO_SESSION_SECRET:?set RADIO_SESSION_SECRET (openssl rand -hex 32)}
       RADIO_ADMIN_USER: ${RADIO_ADMIN_USER:-admin}
       RADIO_ADMIN_PASSWORD: ${RADIO_ADMIN_PASSWORD:-}
+      RADIO_CONTROL_TOKEN: ${RADIO_CONTROL_TOKEN:?set RADIO_CONTROL_TOKEN (openssl rand -hex 16)}
       RADIO_COOKIE_SECURE: "false"
     depends_on:
       - postgres

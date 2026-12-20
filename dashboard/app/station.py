@@ -43,9 +43,12 @@ async def post_json(path: str) -> Any:
 
 async def _request_json(method: str, path: str) -> Any:
     url = settings.station_url.rstrip("/") + path
+    headers = {}
+    if settings.control_token:
+        headers["X-Radio-Control"] = settings.control_token
     try:
         async with httpx.AsyncClient(timeout=settings.station_timeout_sec) as client:
-            response = await client.request(method, url)
+            response = await client.request(method, url, headers=headers)
     except httpx.HTTPError as exc:
         logger.warning("station %s %s failed: %s", method, path, exc)
         raise StationError("station unreachable") from exc

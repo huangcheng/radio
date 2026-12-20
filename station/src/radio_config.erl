@@ -9,6 +9,7 @@
     get/1,
     get/2,
     music_dir/0,
+    control_token/0,
     listen_ip/0,
     listen_port/0,
     public_scheme/0,
@@ -84,6 +85,19 @@ music_dir() ->
         _ -> get(music_dir, "/var/lib/radio/music")
     end,
     filename:absname(text(music_dir, Dir)).
+
+%% @doc Shared secret gating control POSTs (/skip, /playlist/activate).
+%% Prefer env RADIO_CONTROL_TOKEN; unset means control routes are disabled.
+-spec control_token() -> string() | undefined.
+control_token() ->
+    case os:getenv("RADIO_CONTROL_TOKEN") of
+        S when is_list(S), S =/= "" -> S;
+        _ ->
+            case get(control_token, "") of
+                "" -> undefined;
+                T -> text(control_token, T)
+            end
+    end.
 
 -spec listen_ip() -> ip_address().
 listen_ip() ->

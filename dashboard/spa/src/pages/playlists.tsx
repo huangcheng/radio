@@ -409,11 +409,8 @@ export function PlaylistsPage() {
           )}
 
           <p className="font-mono text-[11px] text-muted-foreground">
-            Stream URL tip:{" "}
-            <span className="text-foreground">
-              /stream?playlist={selectedSlug || "slug"}
-            </span>{" "}
-            switches the station for everyone, then plays.
+            Activation switches the station for everyone; listeners use{" "}
+            <span className="text-foreground">/stream</span>.
           </p>
         </section>
       </div>

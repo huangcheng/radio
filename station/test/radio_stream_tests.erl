@@ -20,9 +20,10 @@ start() ->
     Root = os:getenv("TMPDIR", "/tmp"),
     Dir = filename:join(Root, "radio-eunit-" ++ integer_to_list(erlang:system_time(nanosecond))),
     ok = file:make_dir(Dir),
-    Old = [{Key, os:getenv(Key)} || Key <- ["RADIO_MUSIC_DIR", "RADIO_LISTEN_PORT"]],
+    Old = [{Key, os:getenv(Key)} || Key <- ["RADIO_MUSIC_DIR", "RADIO_LISTEN_PORT", "RADIO_CONTROL_TOKEN"]],
     true = os:putenv("RADIO_MUSIC_DIR", Dir),
     true = os:putenv("RADIO_LISTEN_PORT", "0"),
+    true = os:putenv("RADIO_CONTROL_TOKEN", "test-control-token"),
     try
         application:load(radio),
         application:set_env(radio, icy_metaint, ?INTERVAL),
@@ -60,20 +61,33 @@ http() ->
     end, [{"GET /missing", <<"404">>}, {"POST /stream", <<"405">>},
           {"GET /stream?format=ape", <<"501">>}, {"GET /stream?format=invalid", <<"400">>},
           {"GET /skip", <<"405">>}]),
-    {SkipSock, SkipHeaders} = request("POST /skip", false),
+    {SkipSock, SkipHeaders} = request("POST /skip", false, control_headers()),
     ?assertMatch(<<"HTTP/1.0 200 OK\r\nContent-Type: application/json", _/binary>>, SkipHeaders),
     {ok, SkipBody} = gen_tcp:recv(SkipSock, 0, 1000),
     gen_tcp:close(SkipSock),
     ?assertEqual(#{<<"ok">> => true}, json:decode(SkipBody)),
+    %% Control routes are token-gated: no header or a wrong token is 403.
+    lists:foreach(fun(Extra) ->
+        {NoAuth, NoAuthHdr} = request("POST /skip", false, Extra),
+        ?assertEqual(<<"403">>, binary:part(NoAuthHdr, 9, 3)),
+        gen_tcp:close(NoAuth),
+        {NoAuthAct, NoAuthActHdr} = request("POST /playlist/activate?playlist=all", false, Extra),
+        ?assertEqual(<<"403">>, binary:part(NoAuthActHdr, 9, 3)),
+        gen_tcp:close(NoAuthAct)
+    end, [[], ["X-Radio-Control: wrong-token\r\n"]]),
+    %% The public stream URL must not switch playlists for everyone.
+    {StreamSock, StreamHdr} = request("GET /stream?playlist=nope", false),
+    ?assertMatch(<<"HTTP/1.0 200 OK\r\n", _/binary>>, StreamHdr),
+    gen_tcp:close(StreamSock),
     {PlSock, PlHeaders} = request("GET /playlists", false),
     ?assertMatch(<<"HTTP/1.0 200 OK\r\nContent-Type: application/json", _/binary>>, PlHeaders),
     {ok, PlBody} = gen_tcp:recv(PlSock, 0, 1000),
     gen_tcp:close(PlSock),
     #{<<"active">> := <<"all">>, <<"playlists">> := _} = json:decode(PlBody),
-    {BadAct, BadActHdr} = request("POST /playlist/activate?playlist=missing", false),
+    {BadAct, BadActHdr} = request("POST /playlist/activate?playlist=missing", false, control_headers()),
     ?assertEqual(<<"400">>, binary:part(BadActHdr, 9, 3)),
     gen_tcp:close(BadAct),
-    {ActSock, ActHdr} = request("POST /playlist/activate?playlist=all", false),
+    {ActSock, ActHdr} = request("POST /playlist/activate?playlist=all", false, control_headers()),
     ?assertMatch(<<"HTTP/1.0 200 OK\r\nContent-Type: application/json", _/binary>>, ActHdr),
     {ok, ActBody} = gen_tcp:recv(ActSock, 0, 1000),
     gen_tcp:close(ActSock),
@@ -240,12 +254,18 @@ output(Port, Acc) ->
     end.
 
 request(Line, Metadata) ->
+    request(Line, Metadata, []).
+
+request(Line, Metadata, ExtraHeaders) ->
     {ok, Sock} = gen_tcp:connect({127,0,0,1}, radio_listener:port(),
                                  [binary, {packet, line}, {active, false}], 1000),
     ok = gen_tcp:send(Sock, [Line, " HTTP/1.1\r\nHost: localhost\r\n"]),
     Meta = case Metadata of true -> "iCy-MetaData: 1\r\n"; false -> [] end,
-    ok = gen_tcp:send(Sock, [Meta, "\r\n"]),
+    ok = gen_tcp:send(Sock, [Meta, ExtraHeaders, "\r\n"]),
     headers(Sock, <<>>).
+
+control_headers() ->
+    ["X-Radio-Control: test-control-token\r\n"].
 
 headers(Sock, Acc) ->
     case gen_tcp:recv(Sock, 0, 2000) of
