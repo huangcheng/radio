@@ -1,6 +1,8 @@
 -module(radio_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("kernel/include/file.hrl").
+-include_lib("stdlib/include/zip.hrl").
 
 format_routes_test() ->
     with_config([{formats, [aac, <<"mp3">>, "AAC"]}, {default_format, aac},
@@ -143,6 +145,12 @@ zip_uri_and_members_test() ->
         {ok, Local} = radio_zip:ensure_local(Uri),
         ?assertEqual(true, filelib:is_regular(Local)),
         ?assertEqual(true, lists:prefix(Cache, filename:absname(Local))),
+        %% Cache keys are full SHA-256 hex, not a collision-prone phash2.
+        Base = filename:basename(Local),
+        ?assertMatch({match, _}, re:run(Base, "^[0-9a-f]{64}\\.flac$")),
+        %% The cache dir must be private to the station user.
+        {ok, CacheInfo} = file:read_file_info(radio_zip:cache_dir()),
+        ?assertEqual(8#700, CacheInfo#file_info.mode band 8#777),
         ok = radio_zip:purge_cache(),
         ?assertEqual(false, filelib:is_regular(Local)),
         {ok, Local2} = radio_zip:ensure_local(Uri),
@@ -151,6 +159,78 @@ zip_uri_and_members_test() ->
     after
         _ = os:unsetenv("RADIO_CACHE_DIR"),
         ok = file:del_dir_r(Dir)
+    end.
+
+zip_member_size_cap_test() ->
+    Root = os:getenv("TMPDIR", "/tmp"),
+    Dir = filename:join(Root, "radio-zipcap-" ++ integer_to_list(erlang:system_time(nanosecond))),
+    ok = file:make_dir(Dir),
+    try
+        Flac = filename:join(Dir, "track.flac"),
+        ok = write_flac(Flac, []),
+        {ok, FlacBin} = file:read_file(Flac),
+        Zip = filename:join(Dir, "album.zip"),
+        {ok, _} = zip:create(Zip, [{"Album/01.flac", FlacBin}]),
+        %% Lie in the central directory: declared size beyond the cap must
+        %% be refused before any extraction work.
+        {ok, ZipBin} = file:read_file(Zip),
+        Huge = 3 * 1024 * 1024 * 1024,
+        Patched = patch_central_size(ZipBin, Huge),
+        ok = file:write_file(Zip, Patched),
+        Cache = filename:join(Dir, "cache"),
+        true = os:putenv("RADIO_CACHE_DIR", Cache),
+        Uri = radio_zip:make_uri(Zip, "Album/01.flac"),
+        ?assertEqual({error, member_too_large}, radio_zip:ensure_local(Uri))
+    after
+        _ = os:unsetenv("RADIO_CACHE_DIR"),
+        ok = file:del_dir_r(Dir)
+    end.
+
+%% Rewrite the uncompressed-size field of every central-directory entry.
+patch_central_size(ZipBin, Size) ->
+    Sig = <<"PK", 1, 2>>,
+    case binary:match(ZipBin, Sig) of
+        nomatch ->
+            ZipBin;
+        {Pos, _} ->
+            %% Central header: size field at offset 24 from the signature.
+            Before = binary:part(ZipBin, 0, Pos + 24),
+            Rest = binary:part(ZipBin, Pos + 28, byte_size(ZipBin) - Pos - 28),
+            Tail = patch_central_size(Rest, Size),
+            <<Before/binary, Size:32/little, Tail/binary>>
+    end.
+
+zip_exit_cleanup_test() ->
+    Root = os:getenv("TMPDIR", "/tmp"),
+    Dir = filename:join(Root, "radio-zipexit-" ++ integer_to_list(erlang:system_time(nanosecond))),
+    ok = file:make_dir(Dir),
+    try
+        Flac = filename:join(Dir, "track.flac"),
+        ok = write_flac(Flac, []),
+        {ok, FlacBin} = file:read_file(Flac),
+        Zip = filename:join(Dir, "album.zip"),
+        {ok, _} = zip:create(Zip, [{"Album/01.flac", FlacBin}]),
+        Cache = filename:join(Dir, "cache"),
+        true = os:putenv("RADIO_CACHE_DIR", Cache),
+        application:set_env(radio, music_dir, Dir),
+        Uri = radio_zip:make_uri(Zip, "Album/01.flac"),
+        {ok, Local} = radio_zip:ensure_local(Uri),
+        ?assertEqual(true, filelib:is_regular(Local)),
+        %% Simulate the playlist's EXIT handling for a killed decoder:
+        %% cleanup must remove the materialized member.
+        ok = radio_zip:cleanup(Uri),
+        ?assertEqual(false, filelib:is_regular(Local)),
+        ?assertEqual([], tmp_dirs(radio_zip:cache_dir()))
+    after
+        application:unset_env(radio, music_dir),
+        _ = os:unsetenv("RADIO_CACHE_DIR"),
+        ok = file:del_dir_r(Dir)
+    end.
+
+tmp_dirs(Dir) ->
+    case file:list_dir(Dir) of
+        {ok, Names} -> [N || N <- Names, lists:prefix("tmp-", N)];
+        {error, _} -> []
     end.
 
 write_flac(Path, Meta) ->

@@ -159,6 +159,9 @@ handle_cast(_Msg, State) ->
     {noreply, State}.
 
 handle_info({'EXIT', Pid, Reason}, #state{decoder = Pid, current = Path} = State) ->
+    %% Cleanup here, not in the decoder: an externally killed decoder
+    %% (kill/skip/activate) never runs its own after-block.
+    radio_zip:cleanup(Path),
     Idle = State#state{current = undefined, current_title = undefined, decoder = undefined},
     case Reason of
         normal -> {noreply, maybe_start(Idle#state{failures = 0})};
@@ -193,6 +196,13 @@ apply_library(State, Library) ->
     Current = State#state.current,
     Kept = [P || P <- State#state.queue, maps:is_key(P, New)],
     Added = [P || P <- Library, P =/= Current, not maps:is_key(P, Old)],
+    %% Dropped zip members: remove prefetched cache files nobody will play.
+    lists:foreach(fun(P) ->
+        case maps:is_key(P, New) of
+            false -> radio_zip:cleanup(P);
+            true -> ok
+        end
+    end, State#state.queue),
     State#state{queue = Kept ++ Added, library = Library}.
 
 maybe_start(#state{decoder = Pid} = State) when is_pid(Pid) ->

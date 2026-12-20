@@ -8,9 +8,10 @@
 -module(radio_zip).
 
 -include_lib("stdlib/include/zip.hrl").
+-include_lib("kernel/include/file.hrl").
 
 %% Public helpers used from tests / prefetch / future callers.
--ignore_xref([is_uri/1, prefetch/1, purge_cache/0]).
+-ignore_xref([is_uri/1, prefetch/1, purge_cache/0, cache_dir/0]).
 
 -export([
     is_uri/1,
@@ -21,7 +22,8 @@
     ensure_local/1,
     cleanup/1,
     prefetch/1,
-    purge_cache/0
+    purge_cache/0,
+    cache_dir/0
 ]).
 
 -define(EXTENSIONS, [
@@ -30,6 +32,9 @@
 ]).
 
 -define(JUNK, ["__macosx", ".ds_store", "thumbs.db"]).
+
+%% Hard cap on one extracted member (zip-bomb guard).
+-define(MAX_MEMBER_BYTES, 2147483648).
 
 -spec is_uri(file:filename_all()) -> boolean().
 is_uri(Ref) when is_binary(Ref) ->
@@ -151,12 +156,32 @@ materialize(Uri, Zip, Member) ->
         true ->
             {ok, Dest};
         false ->
-            case filelib:ensure_dir(Dest) of
+            case declared_size_ok(Zip, Member) of
                 ok ->
-                    extract_member(Zip, Member, Dest);
-                {error, Reason} ->
-                    {error, Reason}
+                    case filelib:ensure_dir(Dest) of
+                        ok ->
+                            extract_member(Zip, Member, Dest);
+                        {error, Reason} ->
+                            {error, Reason}
+                    end;
+                {error, _} = Err ->
+                    Err
             end
+    end.
+
+%% Refuse members whose central directory declares more than the cap
+%% before doing any extraction work.
+declared_size_ok(Zip, Member) ->
+    case zip:list_dir(Zip) of
+        {ok, Entries} ->
+            case [I || #zip_file{name = N, info = I} <- Entries, N =:= Member] of
+                [#file_info{size = Size}] when Size > ?MAX_MEMBER_BYTES ->
+                    {error, member_too_large};
+                _ ->
+                    ok
+            end;
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 extract_member(Zip, Member, Dest) ->
@@ -166,17 +191,12 @@ extract_member(Zip, Member, Dest) ->
             try
                 case zip:extract(Zip, [{cwd, TmpDir}, {file_list, [Member]}]) of
                     {ok, [Extracted]} ->
-                        case file:rename(Extracted, Dest) of
-                            ok ->
-                                {ok, Dest};
-                            {error, _} ->
-                                case file:copy(Extracted, Dest) of
-                                    {ok, _} ->
-                                        _ = file:delete(Extracted),
-                                        {ok, Dest};
-                                    {error, Reason} ->
-                                        {error, Reason}
-                                end
+                        case filelib:file_size(Extracted) > ?MAX_MEMBER_BYTES of
+                            true ->
+                                _ = file:delete(Extracted),
+                                {error, member_too_large};
+                            false ->
+                                move_to_cache(Extracted, Dest)
                         end;
                     {ok, []} ->
                         {error, member_not_found};
@@ -190,19 +210,63 @@ extract_member(Zip, Member, Dest) ->
             {error, Reason}
     end.
 
+move_to_cache(Extracted, Dest) ->
+    case file:rename(Extracted, Dest) of
+        ok ->
+            {ok, Dest};
+        {error, _} ->
+            case file:copy(Extracted, Dest) of
+                {ok, _} ->
+                    _ = file:delete(Extracted),
+                    {ok, Dest};
+                {error, Reason} ->
+                    {error, Reason}
+            end
+    end.
+
 cache_path(Uri, Member) ->
     Ext = filename:extension(Member),
-    Hash = integer_to_list(erlang:phash2(Uri, 16#ffffffff), 16),
+    Hash = binary_to_list(binary:encode_hex(crypto:hash(sha256, Uri), lowercase)),
     filename:join(cache_dir(), Hash ++ Ext).
 
 %% Prefer RADIO_CACHE_DIR; otherwise /tmp (writable under read-only station
 %% containers). Never use music_dir — production mounts it :ro.
+%% The dir is private (0700): a shared world-writable cache would let
+%% another local principal substitute audio or purge entries.
+-spec cache_dir() -> file:filename_all().
 cache_dir() ->
+    Dir = preferred_cache_dir(),
+    ok = ensure_private_dir(Dir),
+    Dir.
+
+preferred_cache_dir() ->
     case os:getenv("RADIO_CACHE_DIR") of
-        Dir when is_list(Dir), Dir =/= "" ->
-            filename:absname(Dir);
+        D when is_list(D), D =/= "" ->
+            filename:absname(D);
         _ ->
             filename:join(os:getenv("TMPDIR", "/tmp"), "radio-cache")
+    end.
+
+ensure_private_dir(Dir) ->
+    case file:read_file_info(Dir) of
+        {ok, #file_info{type = directory}} ->
+            %% Always tighten: a pre-existing dir (tests, prior runs, other
+            %% principals) must end up owner-only.
+            _ = file:change_mode(Dir, 8#700),
+            ok;
+        {error, enoent} ->
+            case filelib:ensure_dir(filename:join(Dir, "x")) of
+                ok ->
+                    case file:make_dir(Dir) of
+                        ok -> _ = file:change_mode(Dir, 8#700), ok;
+                        {error, eexist} -> ok;
+                        {error, Reason} -> {error, Reason}
+                    end;
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 is_audio_member(Name) ->

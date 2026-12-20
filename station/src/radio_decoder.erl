@@ -12,26 +12,22 @@ start_link(Path, Title) ->
 play(Ref, Title0) ->
     case radio_zip:ensure_local(Ref) of
         {ok, Path} ->
-            try
-                %% Loose files: refine tags from the path. Zip titles stay as
-                %% the member basename chosen by the playlist (fast, no probe).
-                Title = case radio_zip:is_uri(Ref) of
-                    true -> Title0;
-                    false -> radio_meta:title_from_file(Path, Title0)
-                end,
-                case radio_audio:open_decoder(Path) of
-                    {ok, Port} ->
-                        Bytes = radio_audio:pcm_bytes_per_sec() * ?TICK_MS div 1000,
-                        try
-                            pump(Port, radio_config:formats(), Bytes, <<>>, {first, Title})
-                        after
-                            radio_audio:close(Port)
-                        end;
-                    {error, Reason} ->
-                        exit({decoder_failed, Reason})
-                end
-            after
-                radio_zip:cleanup(Ref)
+            %% Loose files: refine tags from the path. Zip titles stay as
+            %% the member basename chosen by the playlist (fast, no probe).
+            Title = case radio_zip:is_uri(Ref) of
+                true -> Title0;
+                false -> radio_meta:title_from_file(Path, Title0)
+            end,
+            case radio_audio:open_decoder(Path) of
+                {ok, Port} ->
+                    Bytes = radio_audio:pcm_bytes_per_sec() * ?TICK_MS div 1000,
+                    try
+                        pump(Port, radio_config:formats(), Bytes, <<>>, {first, Title})
+                    after
+                        radio_audio:close(Port)
+                    end;
+                {error, Reason} ->
+                    exit({decoder_failed, Reason})
             end;
         {error, Reason} ->
             exit({decoder_failed, Reason})
