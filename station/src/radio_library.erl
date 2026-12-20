@@ -5,6 +5,8 @@
 %%%-------------------------------------------------------------------
 -module(radio_library).
 
+-include_lib("kernel/include/file.hrl").
+
 -behaviour(gen_server).
 
 %% Supervisor and shell entry points.
@@ -29,6 +31,7 @@
 -record(state, {
     dir :: file:filename_all(),
     tracks = [] :: [file:filename_all()],
+    pl_stamp :: undefined | {term(), non_neg_integer()},
     timer :: reference() | undefined
 }).
 
@@ -66,7 +69,11 @@ handle_cast(_Msg, State) ->
 
 handle_info(scan, State) ->
     Tracks = scan_dir(State#state.dir),
-    case State#state.timer =:= undefined orelse Tracks =/= State#state.tracks of
+    Stamp = playlist_stamp(State#state.dir),
+    Changed = State#state.timer =:= undefined
+        orelse Tracks =/= State#state.tracks
+        orelse Stamp =/= State#state.pl_stamp,
+    case Changed of
         true ->
             logger:info("library: ~B track(s) in ~ts", [length(Tracks), State#state.dir]),
             radio_playlist:library_updated(Tracks);
@@ -75,7 +82,7 @@ handle_info(scan, State) ->
     end,
     cancel_timer(State#state.timer),
     Timer = erlang:send_after(radio_config:scan_interval_ms(), self(), scan),
-    {noreply, State#state{tracks = Tracks, timer = Timer}};
+    {noreply, State#state{tracks = Tracks, pl_stamp = Stamp, timer = Timer}};
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -98,6 +105,17 @@ scan_dir(Dir) ->
             lists:sort(filelib:fold_files(Dir, ".*", true, fun collect/2, []));
         false ->
             []
+    end.
+
+%% .playlists.json edits (reorder, delete, rename) must re-resolve the
+%% active playlist even when the track catalog is unchanged.
+playlist_stamp(Dir) ->
+    Path = filename:join(Dir, ".playlists.json"),
+    case file:read_file_info(Path) of
+        {ok, #file_info{mtime = Mtime, size = Size}} ->
+            {Mtime, Size};
+        {error, _} ->
+            undefined
     end.
 
 collect(Path, Acc) ->

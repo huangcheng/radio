@@ -12,7 +12,9 @@ station_test_() ->
         fun({Dir, _}) -> {"rescan, failed track and skip", {timeout, 10, fun() -> queue(Dir) end}} end,
         fun({Dir, _}) -> {"natural track endings and queue wrap", fun() -> wrap(Dir) end} end,
         fun({Dir, _}) -> {"late joins and track change in all formats",
-                          {timeout, 20, fun() -> playback(Dir) end}} end
+                          {timeout, 20, fun() -> playback(Dir) end}} end,
+        fun({Dir, _}) -> {"playlist file edit re-resolves without catalog change",
+                          {timeout, 15, fun() -> playlist_edit(Dir) end}} end
     ]}.
 
 start() ->
@@ -233,6 +235,48 @@ crossings(PCM) ->
 
 tone(Dir, Title, Hz) ->
     tone(Dir, Title, Hz, "5").
+
+%% A .playlists.json edit with an unchanged catalog must still re-resolve
+%% the active playlist (deleted/reordered tracks stop broadcasting).
+playlist_edit(Dir) ->
+    A = tone(Dir, "PA", 440),
+    B = tone(Dir, "PB", 660),
+    scan(),
+    %% Fast scans from the start: with the default 60s interval no rescan
+    %% runs during the test and the edit would never be observed.
+    application:set_env(radio, scan_interval_ms, 200),
+    radio_library ! scan,
+    await(fun radio_library:tracks/0, [A, B], 200),
+    Doc = #{
+        <<"active">> => <<"pick">>,
+        <<"playlists">> => #{
+            <<"all">> => #{<<"name">> => <<"All tracks">>, <<"tracks">> => null},
+            <<"pick">> => #{<<"name">> => <<"Pick">>,
+                          <<"tracks">> => [ub(A), ub(B)]}
+        }
+    },
+    PlPath = filename:join(Dir, ".playlists.json"),
+    ok = file:write_file(PlPath, json:encode(Doc)),
+    ok = radio_playlist:activate("pick"),
+    await(fun radio_playlist:tracks/0, [A, B], 200),
+    %% Let a scan record the file stamp before editing it.
+    receive after 400 -> ok end,
+    %% Reorder without touching the catalog; fast scans must pick it up.
+    Doc2 = Doc#{<<"playlists">> => #{
+        <<"all">> => #{<<"name">> => <<"All tracks">>, <<"tracks">> => null},
+        <<"pick">> => #{<<"name">> => <<"Pick">>,
+                      <<"tracks">> => [ub(B)]}
+    }},
+    ok = file:write_file(PlPath, json:encode(Doc2)),
+    await(fun radio_playlist:tracks/0, [B], 200),
+    application:set_env(radio, scan_interval_ms, 60000),
+    ok = file:delete(A),
+    ok = file:delete(B),
+    scan(),
+    radio_playlist:skip(),
+    await(fun radio_playlist:now_playing/0, idle, 200).
+
+ub(S) -> unicode:characters_to_binary(S).
 
 tone(Dir, Title, Hz, Duration) ->
     Path = filename:join(Dir, Title ++ ".wav"),
