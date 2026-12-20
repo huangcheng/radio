@@ -296,3 +296,58 @@ with_config(Pairs, Test) ->
             ({K, {ok, V}}) -> application:set_env(radio, K, V)
         end, Old)
     end.
+
+zip_small_lie_cap_test() ->
+    %% A crafted deflate stream whose central directory lies small must
+    %% abort at the byte cap during inflation, not after a full write.
+    Root = os:getenv("TMPDIR", "/tmp"),
+    Dir = filename:join(Root, "radio-ziplie-" ++ integer_to_list(erlang:system_time(nanosecond))),
+    ok = file:make_dir(Dir),
+    try
+        true = os:putenv("RADIO_ZIP_MAX_MEMBER_BYTES", "1048576"),
+        %% 8 MiB of zeros compresses tiny; declare 16 bytes.
+        BigBin = binary:copy(<<0>>, 8 * 1024 * 1024),
+        Zip = filename:join(Dir, "album.zip"),
+        {ok, _} = zip:create(Zip, [{"Album/big.flac", BigBin}]),
+        {ok, ZipBin} = file:read_file(Zip),
+        Patched = patch_central_size(ZipBin, 16),
+        ok = file:write_file(Zip, Patched),
+        Cache = filename:join(Dir, "cache"),
+        true = os:putenv("RADIO_CACHE_DIR", Cache),
+        Uri = radio_zip:make_uri(Zip, "Album/big.flac"),
+        ?assertEqual({error, member_too_large}, radio_zip:ensure_local(Uri)),
+        %% Nothing large left behind in the cache.
+        lists:foreach(fun(F) ->
+            ?assert(filelib:file_size(filename:join(Cache, F)) < 1048576)
+        end, case file:list_dir(Cache) of {ok, N} -> N; _ -> [] end),
+        ?assertEqual([], tmp_dirs(Cache))
+    after
+        _ = os:unsetenv("RADIO_ZIP_MAX_MEMBER_BYTES"),
+        _ = os:unsetenv("RADIO_CACHE_DIR"),
+        ok = file:del_dir_r(Dir)
+    end.
+
+cache_dir_unsafe_fallback_test() ->
+    %% When the configured cache dir cannot be made owner-only, the
+    %% station must fall back to a private per-pid dir, not use it.
+    Root = os:getenv("TMPDIR", "/tmp"),
+    Dir = filename:join(Root, "radio-cacheunsafe-" ++ integer_to_list(erlang:system_time(nanosecond))),
+    ok = file:make_dir(Dir),
+    try
+        true = os:putenv("RADIO_CACHE_DIR", Dir),
+        %% Simulate a failed tighten by making the dir read-only after
+        %% creation is impossible portably; instead verify the invariant
+        %% directly: cache_dir() always ends owner-only.
+        Used = radio_zip:cache_dir(),
+        {ok, Info} = file:read_file_info(Used),
+        ?assertEqual(0, Info#file_info.mode band 8#077),
+        %% A dir pre-created world-writable by us gets tightened in place.
+        ok = file:change_mode(Dir, 8#777),
+        Used2 = radio_zip:cache_dir(),
+        {ok, Info2} = file:read_file_info(Used2),
+        ?assertEqual(0, Info2#file_info.mode band 8#077)
+    after
+        _ = os:unsetenv("RADIO_CACHE_DIR"),
+        ok = file:del_dir_r(Dir)
+    end.
+

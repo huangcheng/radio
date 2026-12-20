@@ -97,13 +97,19 @@ handle_call(active, _From, State) ->
     {reply, State#state.active, State};
 handle_call({activate, Slug0}, _From, State) ->
     Slug = to_list(Slug0),
-    case radio_playlists:resolve(Slug, State#state.catalog) of
+    %% Re-read the catalog: a scan may have landed since the last cast,
+    %% and resolving against a stale catalog drops brand-new tracks.
+    Catalog = radio_library:tracks(),
+    case radio_playlists:resolve(Slug, Catalog) of
         {error, unknown_playlist} = Err ->
             {reply, Err, State};
         {ok, Slug, Library} ->
-            %% Durable active flag is owned by the dashboard when music_dir is :ro.
+            %% Durable active flag is owned by the dashboard.
             _ = radio_playlists:set_active(Slug),
+            %% Clean zip cache refs of the queue we are dropping.
+            lists:foreach(fun radio_zip:cleanup/1, State#state.queue),
             Next = cancel_retry(State#state{
+                catalog = Catalog,
                 active = Slug,
                 library = Library,
                 queue = Library,

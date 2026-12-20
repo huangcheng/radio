@@ -332,3 +332,12 @@ def test_playlist_refs_are_root_relative(tmp_path: Path):
     assert playlists_mod.ref_to_library_path(root, abs_ref) == "a.flac"
     refs = playlists_mod.validate_track_paths(root, [abs_ref, "a.flac"])
     assert refs == ["a.flac"]
+
+
+def test_load_doc_missing_file_does_not_write(tmp_path: Path):
+    """Reads must not create the file outside the lock (race family)."""
+    root = tmp_path / "music"
+    root.mkdir()
+    doc = playlists_mod.load_doc(root)
+    assert doc["active"] == "all"
+    assert not (root / ".playlists.json").exists(), "load_doc wrote on read"

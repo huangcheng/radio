@@ -39,11 +39,14 @@ def _default_doc() -> dict[str, Any]:
 
 
 def load_doc(root: Path) -> dict[str, Any]:
+    """Read-only: a missing file yields the default doc without writing.
+
+    Creating the file on read raced concurrent writers outside the lock;
+    mutate_doc creates it under the lock when a mutation needs it.
+    """
     path = playlists_path(root)
     if not path.is_file():
-        doc = _default_doc()
-        save_doc(root, doc)
-        return doc
+        return _default_doc()
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:

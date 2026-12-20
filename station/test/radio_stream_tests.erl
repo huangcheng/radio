@@ -7,10 +7,14 @@
 
 station_test_() ->
     {foreach, fun start/0, fun stop/1, [
+        fun({Dir, _}) -> {"control routes fail closed without token",
+                   {timeout, 10, fun() -> control_disabled_test(Dir) end}} end,
         fun(_) -> {"HTTP negotiation and idle disconnect", fun http/0} end,
         fun(_) -> {"format isolation and listener shutdown", fun lifecycle/0} end,
         fun({Dir, _}) -> {"rescan, failed track and skip", {timeout, 10, fun() -> queue(Dir) end}} end,
         fun({Dir, _}) -> {"natural track endings and queue wrap", fun() -> wrap(Dir) end} end,
+        fun({Dir, _}) -> {"activation cleans dropped zip cache",
+                          {timeout, 15, fun() -> activate_cleans_cache_test(Dir) end}} end,
         fun({Dir, _}) -> {"late joins and track change in all formats",
                           {timeout, 20, fun() -> playback(Dir) end}} end,
         fun({Dir, _}) -> {"playlist file edit re-resolves without catalog change",
@@ -130,7 +134,8 @@ lifecycle() ->
     ?assertEqual(1, radio_hub:listener_count(aac)),
     ok = supervisor:terminate_child(radio_sup, radio_listener),
     ?assertEqual({error, closed}, gen_tcp:recv(AAC, 0, 1000)),
-    await(fun() -> radio_hub:listener_count(aac) end, 0).
+    await(fun() -> radio_hub:listener_count(aac) end, 0),
+    ok.
 
 queue(Dir) ->
     Bad = filename:join(Dir, "bad.mp3"),
@@ -330,4 +335,79 @@ await(F, Expected, Left) ->
     case F() of
         Expected -> ok;
         _ -> receive after 20 -> await(F, Expected, Left - 1) end
+    end.
+
+control_disabled_test(_Dir) ->
+    %% Fail-closed: without RADIO_CONTROL_TOKEN control POSTs answer 503.
+    Old = os:getenv("RADIO_CONTROL_TOKEN"),
+    true = os:unsetenv("RADIO_CONTROL_TOKEN"),
+    try
+        {Sock, Hdr} = request("POST /skip", false, []),
+        ?assertEqual(<<"503">>, binary:part(Hdr, 9, 3)),
+        gen_tcp:close(Sock),
+        {Sock2, Hdr2} = request("POST /playlist/activate?playlist=all", false,
+                               ["X-Radio-Control: anything\r\n"]),
+        ?assertEqual(<<"503">>, binary:part(Hdr2, 9, 3)),
+        gen_tcp:close(Sock2)
+    after
+        case Old of
+            false -> ok;
+            V -> true = os:putenv("RADIO_CONTROL_TOKEN", V)
+        end
+    end.
+
+activate_cleans_cache_test(Dir) ->
+    %% Switching playlists must clean zip cache refs of the dropped queue
+    %% (finding 27: prefetched files nobody will play).
+    Flac = filename:join(Dir, "tone-z.wav"),
+    ffmpeg(["-f", "lavfi", "-i", "sine=frequency=550:duration=30", Flac]),
+    {ok, FlacBin} = file:read_file(Flac),
+    Zip = filename:join(Dir, "album-z.zip"),
+    {ok, _} = zip:create(Zip, [{"z.wav", FlacBin}, {"z2.wav", FlacBin}]),
+    Cache = filename:join(Dir, "cache-z"),
+    true = os:putenv("RADIO_CACHE_DIR", Cache),
+    try
+        Uri = radio_zip:make_uri(Zip, "z.wav"),
+        Uri2 = radio_zip:make_uri(Zip, "z2.wav"),
+        Doc = #{
+            <<"active">> => <<"zpick">>,
+            <<"playlists">> => #{
+                <<"all">> => #{<<"name">> => <<"All tracks">>, <<"tracks">> => null},
+                <<"zpick">> => #{<<"name">> => <<"Z">>,
+                               <<"tracks">> => [<<"album-z.zip/z.wav">>,
+                                                <<"album-z.zip/z2.wav">>]},
+                <<"zother">> => #{<<"name">> => <<"Other">>,
+                                <<"tracks">> => [<<"tone-z.wav">>]}
+            }
+        },
+        ok = file:write_file(filename:join(Dir, ".playlists.json"), json:encode(Doc)),
+        scan(),
+        await(fun() -> length(radio_library:tracks()) > 0 end, true, 200),
+
+        ok = radio_playlist:activate("zpick"),
+        %% Head plays; materialize the tail member into the cache.
+        await(fun() -> radio_playlist:now_playing() =/= idle end, true, 200),
+        await(fun() -> length(radio_playlist:queue()) > 0 end, true, 200),
+        {ok, Local2} = radio_zip:ensure_local(Uri2),
+        ?assert(filelib:is_regular(Local2)),
+        %% Switch away: the dropped tail's cached member must be cleaned
+        %% (decoder EXIT may re-materialize the head briefly; the tail
+        %% must stay gone).
+        ok = radio_playlist:activate("zother"),
+        await(fun() -> filelib:is_regular(Local2) end, false, 200),
+        _ = Uri
+    after
+        _ = os:unsetenv("RADIO_CACHE_DIR"),
+        _ = file:del_dir_r(Cache),
+        _ = file:delete(Flac),
+        _ = file:delete(Zip),
+        _ = file:delete(filename:join(Dir, ".playlists.json")),
+        scan()
+    end.
+
+await_ok(F, 0) -> F();
+await_ok(F, Left) ->
+    case F() of
+        {ok, V} -> {ok, V};
+        _ -> receive after 20 -> await_ok(F, Left - 1) end
     end.
