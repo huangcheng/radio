@@ -9,6 +9,10 @@
     get/1,
     get/2,
     music_dir/0,
+    webdav_url/0,
+    webdav_user/0,
+    webdav_password/0,
+    webdav_enabled/0,
     control_token/0,
     listen_ip/0,
     listen_port/0,
@@ -55,6 +59,7 @@
 validate() ->
     try
         _ = music_dir(),
+        _ = webdav_url(),
         _ = listen_ip(),
         _ = listen_port(),
         _ = public_base_url(),
@@ -85,6 +90,74 @@ music_dir() ->
         _ -> get(music_dir, "/var/lib/radio/music")
     end,
     filename:absname(text(music_dir, Dir)).
+
+%% @doc Optional WebDAV library root. Prefer env RADIO_WEBDAV_URL.
+%% Credentials stay in RADIO_WEBDAV_USER / RADIO_WEBDAV_PASSWORD.
+-spec webdav_url() -> string() | undefined.
+webdav_url() ->
+    Raw = case os:getenv("RADIO_WEBDAV_URL") of
+        S when is_list(S), S =/= "" -> S;
+        _ ->
+            case get(webdav_url, "") of
+                "" -> undefined;
+                undefined -> undefined;
+                U -> text(webdav_url, U)
+            end
+    end,
+    case Raw of
+        undefined -> undefined;
+        Url0 -> normalize_webdav_url(Url0)
+    end.
+
+-spec webdav_user() -> string().
+webdav_user() ->
+    case os:getenv("RADIO_WEBDAV_USER") of
+        S when is_list(S) -> S;
+        _ ->
+            case get(webdav_user, "") of
+                undefined -> "";
+                U -> text_or_empty(U)
+            end
+    end.
+
+-spec webdav_password() -> string().
+webdav_password() ->
+    case os:getenv("RADIO_WEBDAV_PASSWORD") of
+        S when is_list(S) -> S;
+        _ ->
+            case get(webdav_password, "") of
+                undefined -> "";
+                P -> text_or_empty(P)
+            end
+    end.
+
+-spec webdav_enabled() -> boolean().
+webdav_enabled() ->
+    webdav_url() =/= undefined.
+
+normalize_webdav_url(Url0) ->
+    Url = string:trim(Url0, trailing, "/"),
+    case uri_string:parse(Url) of
+        #{scheme := Scheme, host := Host} = Parts
+          when (Scheme =:= "http" orelse Scheme =:= "https"),
+               Host =/= undefined, Host =/= "" ->
+            case maps:get(userinfo, Parts, undefined) of
+                undefined ->
+                    Url;
+                _ ->
+                    error({invalid_config, webdav_url, userinfo_not_allowed})
+            end;
+        _ ->
+            error({invalid_config, webdav_url, Url0})
+    end.
+
+text_or_empty(Value) when is_list(Value); is_binary(Value); is_atom(Value) ->
+    case unicode:characters_to_list(Value) of
+        List when is_list(List) -> List;
+        _ -> ""
+    end;
+text_or_empty(_) ->
+    "".
 
 %% @doc Shared secret gating control POSTs (/skip, /playlist/activate).
 %% Prefer env RADIO_CONTROL_TOKEN; unset means control routes are disabled.

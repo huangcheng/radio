@@ -156,6 +156,15 @@ export function AdminPage() {
           <dl className="mt-4 grid gap-3 sm:grid-cols-2">
             <Row label="Station name" value={config.station_name} />
             <Row label="Music dir" value={config.music_dir} mono />
+            <Row
+              label="WebDAV"
+              value={
+                config.webdav_enabled
+                  ? config.webdav_url || "enabled"
+                  : "off"
+              }
+              mono
+            />
             <Row label="Formats" value={config.formats.join(", ")} mono />
             <Row label="Default format" value={config.default_format} mono />
             <Row label="Bitrate" value={`${config.bitrate_kbps} kbps`} />

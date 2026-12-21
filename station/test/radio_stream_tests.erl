@@ -18,7 +18,9 @@ station_test_() ->
         fun({Dir, _}) -> {"late joins and track change in all formats",
                           {timeout, 20, fun() -> playback(Dir) end}} end,
         fun({Dir, _}) -> {"playlist file edit re-resolves without catalog change",
-                          {timeout, 15, fun() -> playlist_edit(Dir) end}} end
+                          {timeout, 15, fun() -> playlist_edit(Dir) end}} end,
+        fun({Dir, _}) -> {"webdav track is listed and broadcast",
+                          {timeout, 20, fun() -> webdav_playback(Dir) end}} end
     ]}.
 
 start() ->
@@ -34,7 +36,8 @@ start() ->
         application:load(radio),
         application:set_env(radio, icy_metaint, ?INTERVAL),
         application:set_env(radio, scan_interval_ms, 60000),
-        {ok, [radio]} = application:ensure_all_started(radio),
+        {ok, Started} = application:ensure_all_started(radio),
+        true = lists:member(radio, Started),
         [] = radio_library:tracks(),
         {Dir, Old}
     catch
@@ -114,7 +117,13 @@ http() ->
     #{<<"music_dir">> := _, <<"formats">> := ConfigFormats,
       <<"default_format">> := _, <<"bitrate_kbps">> := _,
       <<"scan_interval_ms">> := _, <<"stream_url">> := _,
-      <<"station_name">> := _} = json:decode(ConfigBody),
+      <<"station_name">> := _, <<"webdav_enabled">> := false,
+      <<"webdav_url">> := null} = json:decode(ConfigBody),
+    {LibSock, LibHeaders} = request("GET /library", false),
+    ?assertMatch(<<"HTTP/1.0 200 OK\r\nContent-Type: application/json", _/binary>>, LibHeaders),
+    {ok, LibBody} = gen_tcp:recv(LibSock, 0, 1000),
+    gen_tcp:close(LibSock),
+    #{<<"tracks">> := _, <<"count">> := _} = json:decode(LibBody),
     ?assert(is_list(ConfigFormats), ConfigFormats),
     {Client, Plain} = request("GET /stream", false),
     ?assertEqual(nomatch, binary:match(Plain, <<"icy-metaint:">>)),
@@ -403,6 +412,62 @@ activate_cleans_cache_test(Dir) ->
         _ = file:delete(Zip),
         _ = file:delete(filename:join(Dir, ".playlists.json")),
         scan()
+    end.
+
+webdav_playback(Dir) ->
+    %% Keep the DAV fixture outside music_dir so the local backend cannot
+    %% pick the same file up as a filesystem track.
+    Dav = Dir ++ "-dav-remote",
+    ok = file:make_dir(Dav),
+    Cache = filename:join(Dir, "cache-dav"),
+    Wav = filename:join(Dav, "remote.wav"),
+    ffmpeg(["-f", "lavfi", "-i", "sine=frequency=480:duration=2", Wav]),
+    {Pid, Port} = radio_webdav_tests:start_server(Dav),
+    true = os:putenv("RADIO_WEBDAV_URL", "http://127.0.0.1:" ++ integer_to_list(Port)),
+    true = os:putenv("RADIO_CACHE_DIR", Cache),
+    try
+        Doc = #{
+            <<"active">> => <<"davonly">>,
+            <<"playlists">> => #{
+                <<"all">> => #{<<"name">> => <<"All tracks">>, <<"tracks">> => null},
+                <<"davonly">> => #{<<"name">> => <<"Dav">>,
+                                 <<"tracks">> => [<<"dav:remote.wav">>]}
+            }
+        },
+        ok = file:write_file(filename:join(Dir, ".playlists.json"), json:encode(Doc)),
+        scan(),
+        Uri = "dav:remote.wav",
+        await(fun() -> lists:member(Uri, radio_library:tracks()) end, true, 200),
+        ok = radio_playlist:activate("davonly"),
+        %% now_playing is set before the decoder finishes the download.
+        {ok, Local} = await_ok(fun() -> radio_store:ensure_local(Uri) end, 200),
+        ?assert(filelib:is_regular(Local)),
+        await(fun() ->
+            case radio_playlist:now_playing() of
+                {ok, Uri, _} -> true;
+                _ -> false
+            end
+        end, true, 200),
+        {StreamSock, StreamHdr} = request("GET /stream.wav", false),
+        ?assertMatch(<<"HTTP/1.0 200 OK\r\n", _/binary>>, StreamHdr),
+        {ok, Audio} = gen_tcp:recv(StreamSock, 0, 2000),
+        ?assert(byte_size(Audio) > 0),
+        gen_tcp:close(StreamSock),
+        {LibSock, _} = request("GET /library", false),
+        {ok, LibBody} = gen_tcp:recv(LibSock, 0, 1000),
+        gen_tcp:close(LibSock),
+        #{<<"tracks">> := Tracks} = json:decode(LibBody),
+        ?assert(lists:any(fun(T) -> maps:get(<<"path">>, T) =:= <<"webdav/remote.wav">> end, Tracks))
+    after
+        radio_webdav_tests:stop_server(Pid),
+        _ = os:unsetenv("RADIO_WEBDAV_URL"),
+        _ = os:unsetenv("RADIO_CACHE_DIR"),
+        _ = file:del_dir_r(Dav),
+        _ = file:del_dir_r(Cache),
+        _ = file:delete(filename:join(Dir, ".playlists.json")),
+        ok = radio_playlist:activate("all"),
+        scan(),
+        radio_playlist:skip()
     end.
 
 await_ok(F, 0) -> F();

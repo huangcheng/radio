@@ -107,7 +107,7 @@ handle_call({activate, Slug0}, _From, State) ->
             %% Durable active flag is owned by the dashboard.
             _ = radio_playlists:set_active(Slug),
             %% Clean zip cache refs of the queue we are dropping.
-            lists:foreach(fun radio_zip:cleanup/1, State#state.queue),
+            lists:foreach(fun radio_store:cleanup/1, State#state.queue),
             Next = cancel_retry(State#state{
                 catalog = Catalog,
                 active = Slug,
@@ -167,7 +167,7 @@ handle_cast(_Msg, State) ->
 handle_info({'EXIT', Pid, Reason}, #state{decoder = Pid, current = Path} = State) ->
     %% Cleanup here, not in the decoder: an externally killed decoder
     %% (kill/skip/activate) never runs its own after-block.
-    radio_zip:cleanup(Path),
+    radio_store:cleanup(Path),
     Idle = State#state{current = undefined, current_title = undefined, decoder = undefined},
     case Reason of
         normal -> {noreply, maybe_start(Idle#state{failures = 0})};
@@ -205,7 +205,7 @@ apply_library(State, Library) ->
     %% Dropped zip members: remove prefetched cache files nobody will play.
     lists:foreach(fun(P) ->
         case maps:is_key(P, New) of
-            false -> radio_zip:cleanup(P);
+            false -> radio_store:cleanup(P);
             true -> ok
         end
     end, State#state.queue),
@@ -222,7 +222,7 @@ maybe_start(#state{queue = [Path | Rest]} = State) ->
     Title = radio_meta:display_title(Path),
     Decoder = radio_decoder:start_link(Path, Title),
     case Rest of
-        [Next | _] -> radio_zip:prefetch(Next);
+        [Next | _] -> radio_store:prefetch(Next);
         [] -> ok
     end,
     logger:info("playlist: playing ~ts (queue_len=~B active=~ts)",

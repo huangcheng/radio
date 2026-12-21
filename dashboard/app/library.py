@@ -117,6 +117,35 @@ def _zip_member_track(zip_rel: str, member: str, size: int, mtime: int) -> dict:
     }
 
 
+def is_webdav_path(rel: str) -> bool:
+    rel = rel.strip().lstrip("/")
+    return rel == "webdav" or rel.startswith("webdav/")
+
+
+async def catalog_tracks(root: Path) -> list[dict]:
+    """Prefer the station catalog (all storage backends). Fall back to a local walk."""
+    try:
+        payload = await station_client.get_json("/library")
+    except station_client.StationError:
+        return list_tracks(root)
+    if isinstance(payload, dict) and isinstance(payload.get("tracks"), list):
+        return [_normalize_catalog_track(t) for t in payload["tracks"] if isinstance(t, dict)]
+    return list_tracks(root)
+
+
+def _normalize_catalog_track(track: dict) -> dict:
+    out = {
+        "path": str(track.get("path") or ""),
+        "name": str(track.get("name") or Path(str(track.get("path") or "")).name),
+        "size": int(track.get("size") or 0),
+        "mtime": int(track.get("mtime") or 0),
+        "source": str(track.get("source") or "file"),
+    }
+    if track.get("zip"):
+        out["zip"] = str(track["zip"])
+    return out
+
+
 def list_tracks(root: Path) -> list[dict]:
     items: list[dict] = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -255,6 +284,8 @@ def _zip_archive_for_rel(root: Path, rel: str) -> Path | None:
 
 
 def delete_track(root: Path, rel: str) -> None:
+    if is_webdav_path(rel):
+        raise HTTPException(status_code=400, detail="WebDAV tracks are read-only")
     archive = _zip_archive_for_rel(root, rel)
     if archive is not None:
         archive.unlink()

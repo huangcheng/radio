@@ -13,12 +13,12 @@ import os
 import re
 import tempfile
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from fastapi import HTTPException
 
-from .library import _safe_rel, _zip_archive_for_rel, list_tracks
+from .library import _safe_rel, _zip_archive_for_rel, is_webdav_path, list_tracks
 
 PLAYLISTS_FILE = ".playlists.json"
 LOCK_FILE = ".playlists.lock"
@@ -121,6 +121,8 @@ def library_path_to_ref(root: Path, rel: str) -> str:
     break when the two processes see different path forms (symlinks).
     """
     rel = rel.strip().lstrip("/")
+    if is_webdav_path(rel):
+        return _webdav_path_to_ref(rel)
     archive = _zip_archive_for_rel(root, rel)
     if archive is not None:
         zip_rel = archive.relative_to(root).as_posix()
@@ -145,6 +147,21 @@ def ref_to_library_path(root: Path, ref: str) -> str | None:
     Accepts root-relative refs and legacy absolute refs.
     """
     root_res = root.resolve()
+    if ref.startswith("dav:"):
+        rest = ref[4:].strip().lstrip("/")
+        if not rest or ".." in Path(rest).parts:
+            return None
+        return f"webdav/{rest}"
+    if ref.startswith("zip:dav:"):
+        rest = ref[8:]
+        if "!" not in rest:
+            return None
+        zip_rel, member = rest.split("!", 1)
+        zip_rel = zip_rel.strip().lstrip("/")
+        member = member.strip().lstrip("/")
+        if not zip_rel or not member or ".." in Path(zip_rel).parts or ".." in Path(member).parts:
+            return None
+        return f"webdav/{zip_rel}/{member}"
     if ref.startswith("zip:"):
         rest = ref[4:]
         if "!" not in rest:
@@ -167,12 +184,15 @@ def ref_to_library_path(root: Path, ref: str) -> str | None:
         return None
 
 
-def known_library_paths(root: Path) -> set[str]:
-    return {t["path"] for t in list_tracks(root)}
+def known_library_paths(root: Path, catalog: list[dict] | None = None) -> set[str]:
+    tracks = catalog if catalog is not None else list_tracks(root)
+    return {t["path"] for t in tracks}
 
 
-def validate_track_paths(root: Path, paths: list[str]) -> list[str]:
-    known = known_library_paths(root)
+def validate_track_paths(
+    root: Path, paths: list[str], catalog: list[dict] | None = None
+) -> list[str]:
+    known = known_library_paths(root, catalog)
     refs: list[str] = []
     seen: set[str] = set()
     for raw in paths:
@@ -187,6 +207,28 @@ def validate_track_paths(root: Path, paths: list[str]) -> list[str]:
         seen.add(ref)
         refs.append(ref)
     return refs
+
+
+def _webdav_path_to_ref(rel: str) -> str:
+    rest = rel.strip().lstrip("/")
+    if rest == "webdav":
+        raise HTTPException(status_code=400, detail="invalid webdav path")
+    if rest.startswith("webdav/"):
+        rest = rest[len("webdav/") :]
+    if not rest or ".." in Path(rest).parts:
+        raise HTTPException(status_code=400, detail="invalid webdav path")
+    parts = PurePosixPath(rest).parts
+    for i, part in enumerate(parts):
+        if part.lower().endswith(".zip"):
+            zip_rel = "/".join(parts[: i + 1])
+            if rest == zip_rel:
+                raise HTTPException(
+                    status_code=400, detail="expected a zip member path, not the zip itself"
+                )
+            if i < len(parts) - 1:
+                member = "/".join(parts[i + 1 :])
+                return f"zip:dav:{zip_rel}!{member}"
+    return f"dav:{rest}"
 
 
 def list_playlists(root: Path) -> dict[str, Any]:
@@ -219,7 +261,13 @@ def list_playlists(root: Path) -> dict[str, Any]:
     return {"active": active, "playlists": items}
 
 
-def upsert_playlist(root: Path, slug: str, name: str, tracks: list[str] | None) -> dict[str, Any]:
+def upsert_playlist(
+    root: Path,
+    slug: str,
+    name: str,
+    tracks: list[str] | None,
+    catalog: list[dict] | None = None,
+) -> dict[str, Any]:
     slug = validate_slug(slug)
     if slug == "all":
         if tracks is not None:
@@ -233,7 +281,7 @@ def upsert_playlist(root: Path, slug: str, name: str, tracks: list[str] | None) 
         return list_playlists(root)
     if tracks is None:
         raise HTTPException(status_code=400, detail="named playlists require a tracks array")
-    refs = validate_track_paths(root, tracks)
+    refs = validate_track_paths(root, tracks, catalog)
 
     def apply(doc: dict[str, Any]) -> dict[str, Any]:
         doc["playlists"][slug] = {"name": name.strip() or slug, "tracks": refs}

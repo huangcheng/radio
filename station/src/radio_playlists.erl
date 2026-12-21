@@ -124,18 +124,24 @@ resolve(Slug0, Catalog) ->
             end
     end.
 
-%% Join root-relative refs onto music_dir; keep absolute refs as-is.
+%% Join root-relative refs onto music_dir; keep absolute and remote refs.
 %% A relative zip ref is "<zip-rel>/<member>": split at the .zip part.
-absolutize_ref("zip:" ++ Rest) ->
+absolutize_ref(Ref) ->
+    case radio_store:keep_ref(Ref) of
+        true -> Ref;
+        false -> absolutize_local(Ref)
+    end.
+
+absolutize_local("zip:" ++ Rest) ->
     case string:split(Rest, "!", leading) of
         [Zip, Member] when Zip =/= "", Member =/= "" ->
             radio_zip:make_uri(absolutize_path(Zip), Member);
         _ ->
             "zip:" ++ Rest
     end;
-absolutize_ref("/" ++ _ = Abs) ->
+absolutize_local("/" ++ _ = Abs) ->
     Abs;
-absolutize_ref(Rel) ->
+absolutize_local(Rel) ->
     case split_zip_rel(Rel) of
         {ZipRel, Member} ->
             radio_zip:make_uri(absolutize_path(ZipRel), Member);

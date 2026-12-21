@@ -10,10 +10,10 @@ start_link(Path, Title) ->
     spawn_link(fun() -> play(Path, Title) end).
 
 play(Ref, Title0) ->
-    case radio_zip:ensure_local(Ref) of
+    case radio_store:ensure_local(Ref) of
         {ok, Path} ->
-            %% Loose files: refine tags from the path. Zip titles stay as
-            %% the member basename chosen by the playlist (fast, no probe).
+            %% Loose files: refine tags from the materialized path. Zip
+            %% titles stay as the member basename (fast, no probe).
             Title = case radio_zip:is_uri(Ref) of
                 true -> Title0;
                 false -> radio_meta:title_from_file(Path, Title0)

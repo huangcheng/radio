@@ -12,11 +12,11 @@
 -spec display_title(file:filename_all()) -> string().
 display_title(Ref) ->
     Fallback = fallback_title(Ref),
-    case radio_zip:is_uri(Ref) of
+    case radio_store:is_remote(Ref) of
         true ->
             %% Do not materialize here — that stalls the playlist between
-            %% tracks. Decoder/prefetch owns the cache file; member basename
-            %% is a good ICY title for zip-backed albums.
+            %% tracks. Decoder/prefetch owns the cache file; basename is a
+            %% good ICY title until the decoder probes a loose cached file.
             Fallback;
         false ->
             title_from_file(Ref, Fallback)
@@ -33,7 +33,7 @@ title_from_file(Path, Fallback) ->
     end.
 
 fallback_title(Ref) ->
-    radio_zip:display_name(Ref).
+    radio_store:display_name(Ref).
 
 format_title(Artist, Title, Fallback) ->
     case {trim(Artist), trim(Title)} of

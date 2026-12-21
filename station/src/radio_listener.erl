@@ -135,6 +135,8 @@ serve(Sock) ->
                             serve_json(Sock, Method, config_body());
                         playlists ->
                             serve_json(Sock, Method, playlists_body());
+                        library ->
+                            serve_json(Sock, Method, library_body());
                         false ->
                             case radio_config:resolve_format(Path) of
                                 {ok, Format} ->
@@ -188,6 +190,7 @@ json_route(Path0) ->
         <<"/status">> -> status;
         <<"/config">> -> config;
         <<"/playlists">> -> playlists;
+        <<"/library">> -> library;
         _ -> false
     end.
 
@@ -251,6 +254,8 @@ config_body() ->
     Formats = [atom_to_binary(F) || F <- radio_config:formats()],
     json:encode(#{
         <<"music_dir">> => unicode:characters_to_binary(radio_config:music_dir()),
+        <<"webdav_enabled">> => radio_config:webdav_enabled(),
+        <<"webdav_url">> => webdav_url_json(),
         <<"formats">> => Formats,
         <<"default_format">> => atom_to_binary(radio_config:default_format()),
         <<"bitrate_kbps">> => radio_config:bitrate_kbps(),
@@ -296,8 +301,21 @@ playlists_body() ->
         <<"playlists">> => radio_playlists:list()
     }).
 
+library_body() ->
+    Tracks = radio_library:catalog(),
+    json:encode(#{
+        <<"tracks">> => Tracks,
+        <<"count">> => length(Tracks)
+    }).
+
+webdav_url_json() ->
+    case radio_config:webdav_url() of
+        undefined -> null;
+        Url -> unicode:characters_to_binary(Url)
+    end.
+
 filename_title(Path) ->
-    radio_zip:display_name(Path).
+    radio_store:display_name(Path).
 
 index_of(Path, Library) ->
     index_of(Path, Library, 0).
@@ -310,10 +328,7 @@ index_of(Path, [_ | Rest], Index) ->
     index_of(Path, Rest, Index + 1).
 
 track_object(Path, Title) ->
-    File = case radio_zip:parse_uri(Path) of
-        {ok, _Zip, Member} -> filename:basename(Member);
-        error -> filename:basename(Path)
-    end,
+    File = radio_store:basename(Path),
     #{
         <<"file">> => unicode:characters_to_binary(File),
         <<"title">> => unicode:characters_to_binary(Title)
@@ -414,7 +429,7 @@ error_response(unknown_format) ->
     Names = [atom_to_list(F) || F <- radio_config:formats()],
     {"400 Bad Request", ["Unknown or disabled format. Use ?format=", lists:join("|", Names), "\n"]};
 error_response(unknown_path) ->
-    {"404 Not Found", "Try /stream, /status, /config, /playlists, or POST /skip\n"};
+    {"404 Not Found", "Try /stream, /status, /config, /playlists, /library, or POST /skip\n"};
 error_response(unknown_playlist) ->
     {"400 Bad Request", "Unknown playlist. Use GET /playlists for slugs.\n"};
 error_response(missing_playlist) ->

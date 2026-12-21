@@ -64,6 +64,8 @@ export type MePayload = { id: number; username: string }
 
 export type FullConfigPayload = {
   music_dir: string
+  webdav_enabled?: boolean
+  webdav_url?: string | null
   formats: string[]
   default_format: string
   bitrate_kbps: number
@@ -96,7 +98,7 @@ export type LibraryTrack = {
   name: string
   size: number
   mtime: number
-  source?: "file" | "zip"
+  source?: "file" | "zip" | "webdav" | "webdav-zip" | string
   zip?: string
 }
 

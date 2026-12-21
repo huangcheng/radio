@@ -31,6 +31,22 @@ rebar3 shell
 Open `http://127.0.0.1:8000/stream` in a player. Empty libraries leave listeners
 connected until the first playable file arrives.
 
+Optional remote library (read, list, broadcast). Credentials stay in the
+environment; the URL must not embed userinfo:
+
+```bash
+export RADIO_WEBDAV_URL=https://dav.example.com/music
+export RADIO_WEBDAV_USER=radio
+export RADIO_WEBDAV_PASSWORD=secret
+```
+
+Storage backends live behind `radio_store`. Local `music_dir` is always on;
+WebDAV is enabled by `RADIO_WEBDAV_URL`. The station lists the remote folder,
+downloads the current (and next) track into `RADIO_CACHE_DIR`, and keeps
+`.playlists.json` on `music_dir`. Dashboard uploads still write to the local
+library; remote tracks are read-only. The same backend interface is the
+extension point for later stores such as S3-compatible object storage.
+
 ```bash
 curl -sSI -H 'Icy-MetaData: 1' 'http://127.0.0.1:8000/stream?format=aac'
 curl -sS 'http://127.0.0.1:8000/status'
@@ -60,6 +76,7 @@ proxies them; public `/config` omits `music_dir`.
 | `/stream?format=wav` | Uncompressed WAV PCM |
 | `/status` | JSON now-playing / playlist / listeners |
 | `/config` | JSON station settings (`music_dir`, formats, bitrate, …) |
+| `/library` | JSON catalog of local and WebDAV tracks (private) |
 
 Legacy aliases: `/stream.mp3`, `/stream.aac`, `/stream.flac`, `/stream.wav`.
 
@@ -72,6 +89,7 @@ Edit [`station/config/sys.config`](station/config/sys.config).
 | Key | Meaning |
 |-----|---------|
 | `music_dir` | Library directory; `RADIO_MUSIC_DIR` overrides |
+| `webdav_url` | Optional WebDAV library root; `RADIO_WEBDAV_URL` overrides |
 | `scan_interval_ms` | Rescan interval (default `5000`) |
 | `listen_host` / `listen_port` | Bind; `RADIO_LISTEN_PORT` overrides port |
 | `public_scheme` / `public_host` / `public_port` | Public URL / `icy-url` |

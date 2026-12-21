@@ -161,7 +161,8 @@ async def playlists_upsert(
 ) -> Any:
     REQUESTS.labels(route="playlists_upsert").inc()
     root = await library.music_root()
-    return playlists.upsert_playlist(root, slug, body.name, body.tracks)
+    catalog = await library.catalog_tracks(root)
+    return playlists.upsert_playlist(root, slug, body.name, body.tracks, catalog)
 
 
 @app.delete("/api/playlists/{slug}")
@@ -243,10 +244,10 @@ async def me(user: auth.RequireUser) -> dict[str, Any]:
 
 @app.get("/api/library")
 async def library_list(_user: auth.RequireUser) -> dict[str, Any]:
-    """List audio files under station music_dir."""
+    """List local music_dir tracks plus any WebDAV catalog from the station."""
     REQUESTS.labels(route="library_list").inc()
     root = await library.music_root()
-    tracks = library.list_tracks(root)
+    tracks = await library.catalog_tracks(root)
     return {"music_dir": str(root), "tracks": tracks, "count": len(tracks)}
 
 

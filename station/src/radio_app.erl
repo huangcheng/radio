@@ -29,10 +29,17 @@ start_station(Dir) ->
             ok = radio_playlists:ensure_file(),
             case radio_sup:start_link() of
                 {ok, _} = Started ->
-                    logger:info("radio music_dir=~ts stream=~ts", [Dir, radio_config:stream_url()]),
+                    logger:info("radio music_dir=~ts stream=~ts~s",
+                                [Dir, radio_config:stream_url(), webdav_log()]),
                     Started;
                 Error -> Error
             end;
         {error, Reason} ->
             {error, {music_dir_unavailable, Dir, Reason}}
+    end.
+
+webdav_log() ->
+    case radio_config:webdav_url() of
+        undefined -> "";
+        Url -> " webdav=" ++ Url
     end.

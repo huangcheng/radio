@@ -312,6 +312,54 @@ async def test_delete_propagation_failure_surfaces(monkeypatch, tmp_path: Path):
     assert exc.value.status_code == 502
 
 
+def test_webdav_playlist_refs(tmp_path: Path):
+    root = tmp_path / "music"
+    root.mkdir()
+    catalog = [
+        {"path": "webdav/Album/01.flac", "name": "01.flac", "size": 1, "mtime": 0, "source": "webdav"},
+        {
+            "path": "webdav/pack.zip/Album/02.flac",
+            "name": "02.flac",
+            "size": 1,
+            "mtime": 0,
+            "source": "webdav-zip",
+            "zip": "webdav/pack.zip",
+        },
+    ]
+    assert playlists_mod.library_path_to_ref(root, "webdav/Album/01.flac") == "dav:Album/01.flac"
+    assert (
+        playlists_mod.library_path_to_ref(root, "webdav/pack.zip/Album/02.flac")
+        == "zip:dav:pack.zip!Album/02.flac"
+    )
+    assert playlists_mod.ref_to_library_path(root, "dav:Album/01.flac") == "webdav/Album/01.flac"
+    assert (
+        playlists_mod.ref_to_library_path(root, "zip:dav:pack.zip!Album/02.flac")
+        == "webdav/pack.zip/Album/02.flac"
+    )
+    out = playlists_mod.upsert_playlist(
+        root,
+        "remote",
+        "Remote",
+        ["webdav/Album/01.flac", "webdav/pack.zip/Album/02.flac"],
+        catalog,
+    )
+    remote = next(p for p in out["playlists"] if p["slug"] == "remote")
+    assert remote["tracks"] == ["webdav/Album/01.flac", "webdav/pack.zip/Album/02.flac"]
+    with pytest.raises(HTTPException) as missing:
+        playlists_mod.upsert_playlist(root, "bad", "Bad", ["webdav/missing.flac"], catalog)
+    assert missing.value.status_code == 400
+
+
+def test_webdav_delete_rejected(tmp_path: Path):
+    from app.library import delete_track
+
+    root = tmp_path / "music"
+    root.mkdir()
+    with pytest.raises(HTTPException) as exc:
+        delete_track(root, "webdav/Album/01.flac")
+    assert exc.value.status_code == 400
+
+
 def test_playlist_refs_are_root_relative(tmp_path: Path):
     """Refs must not embed host-specific absolute paths: the station joins
     them onto its own music_dir (symlinked paths like /tmp vs /private/tmp

@@ -23,7 +23,8 @@
     cleanup/1,
     prefetch/1,
     purge_cache/0,
-    cache_dir/0
+    cache_dir/0,
+    cache_file/2
 ]).
 
 -define(EXTENSIONS, [
@@ -376,6 +377,11 @@ move_to_cache(Extracted, Dest) ->
                     {error, Reason}
             end
     end.
+
+%% @doc Hashed cache path for a track URI. `Name` supplies the extension.
+-spec cache_file(file:filename_all(), string()) -> file:filename_all().
+cache_file(Uri, Name) ->
+    cache_path(to_list(Uri), to_list(Name)).
 
 cache_path(Uri, Member) ->
     Ext = filename:extension(Member),

@@ -58,6 +58,10 @@ function isAudioFile(file: File) {
   return AUDIO_EXT.has(fileExt(file.name))
 }
 
+function isRemoteTrack(track: LibraryTrack) {
+  return Boolean(track.source && track.source !== "file" && track.source !== "zip")
+}
+
 function relativePathOf(file: File): string | undefined {
   const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath
   if (rel && rel.includes("/")) return rel
@@ -192,6 +196,10 @@ export function LibraryPage() {
   }
 
   async function onDelete(track: LibraryTrack) {
+    if (isRemoteTrack(track)) {
+      setError("Remote storage tracks are read-only.")
+      return
+    }
     const fromZip = track.source === "zip" || Boolean(track.zip)
     const label = fromZip
       ? `Remove album zip ${track.zip || track.path}? This deletes the whole archive.`
@@ -222,7 +230,7 @@ export function LibraryPage() {
   return (
     <AdminShell
       title="Library"
-      description="Drop audio, a zip album, or a folder. Zips stay packed; the station plays members from the archive."
+      description="Drop audio, a zip album, or a folder. Zips stay packed. WebDAV tracks are listed from the station catalog and stay read-only."
       username={me.username}
       onLogout={onLogout}
     >
@@ -321,15 +329,21 @@ export function LibraryPage() {
                       {t.path} · {formatBytes(t.size)}
                     </p>
                   </div>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    disabled={busy}
-                    aria-label={`Delete ${t.name}`}
-                    onClick={() => void onDelete(t)}
-                  >
-                    <Trash2 className="size-4 text-destructive" />
-                  </Button>
+                  {isRemoteTrack(t) ? (
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {t.source === "webdav" || t.source === "webdav-zip" ? "WebDAV" : t.source}
+                    </span>
+                  ) : (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      disabled={busy}
+                      aria-label={`Delete ${t.name}`}
+                      onClick={() => void onDelete(t)}
+                    >
+                      <Trash2 className="size-4 text-destructive" />
+                    </Button>
+                  )}
                 </li>
               ))}
             </ul>
