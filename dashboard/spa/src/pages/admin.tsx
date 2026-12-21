@@ -53,9 +53,31 @@ export function AdminPage() {
     }
   }, [nav])
 
+  useEffect(() => {
+    if (!me) return
+    let cancelled = false
+    const tick = async () => {
+      try {
+        const [s, h] = await Promise.all([getFullStatus(), getHealthz()])
+        if (cancelled) return
+        setStatus(s)
+        setHealth(h)
+        setError(null)
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : "status unavailable")
+      }
+    }
+    const id = window.setInterval(() => void tick(), 4000)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+    }
+  }, [me])
+
   async function refreshStatus() {
-    const s = await getFullStatus()
+    const [s, h] = await Promise.all([getFullStatus(), getHealthz()])
     setStatus(s)
+    setHealth(h)
   }
 
   async function onSkip() {

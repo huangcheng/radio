@@ -1,14 +1,15 @@
 export type Track = { file: string; title: string }
 
-/** Public /status — no library / now-playing leakage. */
+/** Public /status — title only, no library paths. */
 export type StatusPayload = {
   station: string
   stream_url: string
   listeners: Record<string, number>
+  now_playing: { title: string } | null
 }
 
 /** Authenticated /api/status/full. */
-export type FullStatusPayload = StatusPayload & {
+export type FullStatusPayload = Omit<StatusPayload, "now_playing"> & {
   now_playing: Track | null
   current_index: number | null
   active_playlist?: string

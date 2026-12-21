@@ -112,11 +112,35 @@ def test_redact_status_drops_music_metadata():
         "station": "Radio",
         "stream_url": "http://localhost/stream",
         "listeners": {"mp3": 2},
+        "now_playing": {"title": "Secret Track"},
     }
-    assert "now_playing" not in public
+    assert "file" not in public["now_playing"]
     assert "playlist" not in public
     assert "queue" not in public
     assert "current_index" not in public
+
+
+def test_redact_status_idle_and_blank_title():
+    idle = redact_status(
+        {
+            "station": "Radio",
+            "stream_url": "http://localhost/stream",
+            "now_playing": None,
+            "listeners": {},
+        }
+    )
+    assert idle["now_playing"] is None
+
+    blank = redact_status(
+        {
+            "station": "Radio",
+            "stream_url": "http://localhost/stream",
+            "now_playing": {"file": "a.flac", "title": "  "},
+            "listeners": {},
+        }
+    )
+    assert blank["now_playing"] is None
+    assert "file" not in blank
 
 
 def test_safe_rel_blocks_traversal(tmp_path: Path):

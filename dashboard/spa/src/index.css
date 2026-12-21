@@ -252,6 +252,33 @@
   }
 }
 
+html:has(.listen-stage),
+body:has(.listen-stage) {
+  height: 100%;
+  overflow: hidden;
+  background: #7d7d7d;
+}
+
+.listen-stage {
+  background: #7d7d7d;
+}
+
+/* The library screen-blends scanlines, which disappears on this gray card.
+   Multiply keeps the dark scan lines visible without recolouring the bars. */
+.listen-stage .crt-effect-wrapper.scanlines-on::after {
+  mix-blend-mode: multiply;
+}
+
+.listen-stage header button,
+.listen-stage header a {
+  color: #c8c8c8;
+}
+
+.listen-stage header button:hover {
+  color: #fff;
+  background: rgb(255 255 255 / 0.1);
+}
+
 /* Listen: quiet instrument wash — one primary bloom, not a rainbow field. */
 .listen-atmosphere {
   background:

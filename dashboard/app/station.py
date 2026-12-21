@@ -19,7 +19,8 @@ PUBLIC_CONFIG_KEYS = (
     "stream_url",
 )
 
-# Public listen surface must not leak library / now-playing / queue.
+# Public listen surface may show the on-air title. File paths, playlist,
+# and queue stay on the authenticated status route.
 PUBLIC_STATUS_KEYS = (
     "station",
     "stream_url",
@@ -73,8 +74,22 @@ def redact_config(full: dict[str, Any]) -> dict[str, Any]:
     return {key: full[key] for key in PUBLIC_CONFIG_KEYS if key in full}
 
 
+def public_now_playing(raw: Any) -> dict[str, str] | None:
+    """Return the on-air title only. Drop file names and any other fields."""
+    if not isinstance(raw, dict):
+        return None
+    title = raw.get("title")
+    if not isinstance(title, str):
+        return None
+    title = title.strip()
+    if not title:
+        return None
+    return {"title": title}
+
+
 def redact_status(full: dict[str, Any]) -> dict[str, Any]:
     out = {key: full[key] for key in PUBLIC_STATUS_KEYS if key in full}
     if "listeners" not in out:
         out["listeners"] = {}
+    out["now_playing"] = public_now_playing(full.get("now_playing"))
     return out

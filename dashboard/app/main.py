@@ -92,7 +92,7 @@ async def healthz() -> dict[str, Any]:
 
 @app.get("/status")
 async def status() -> Any:
-    """Public-safe station status (no now_playing / playlist / queue)."""
+    """Public station status: on-air title only, no file, playlist, or queue."""
     REQUESTS.labels(route="status").inc()
     try:
         full = await station_client.get_json("/status")

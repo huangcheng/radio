@@ -1,22 +1,24 @@
 import { useEffect, useRef, useState } from "react"
 import { Link } from "@tanstack/react-router"
-import { Pause, Play } from "lucide-react"
+
+import CRTEffect from "vault66-crt-effect"
+import "vault66-crt-effect/style.css"
 
 import { getHealthz, getMe, getStatus } from "@/api"
 import {
-  ListenRadioScene,
-  type ListenSceneSignals,
-} from "@/components/listen-radio-scene"
+  ListenTestCard,
+  type ListenCardModel,
+} from "@/components/listen-test-card"
 import { ThemeToggle } from "@/components/theme"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
-const FORMATS = ["mp3", "aac", "flac", "wav"] as const
-type Format = (typeof FORMATS)[number]
 const BIN_COUNT = 32
 
-function streamSrc(format: Format) {
-  return `/stream?format=${format}`
+function announce(model: ListenCardModel) {
+  if (model.mode === "offline") return `${model.station}. Off air.`
+  if (model.mode === "idle") return `${model.station}. Standing by.`
+  return `${model.station}. Now playing ${model.title}.`
 }
 
 export function ListenPage() {
@@ -24,18 +26,17 @@ export function ListenPage() {
   const audioCtxRef = useRef<AudioContext | null>(null)
   const analyserRef = useRef<AnalyserNode | null>(null)
   const sourceRef = useRef<MediaElementAudioSourceNode | null>(null)
-  const rafRef = useRef(0)
-  const signals = useRef<ListenSceneSignals>({
-    playing: false,
-    energy: 0,
-    bins: new Float32Array(BIN_COUNT),
+  const startedRef = useRef(false)
+  const model = useRef<ListenCardModel>({
+    mode: "offline",
+    title: "",
+    station: "Radio",
+    bins: null,
   })
 
-  const [playing, setPlaying] = useState(false)
-  const [format, setFormat] = useState<Format>("mp3")
+  const [spoken, setSpoken] = useState("Radio. Off air.")
+  const [onAir, setOnAir] = useState(false)
   const [station, setStation] = useState("Radio")
-  const [live, setLive] = useState(false)
-  const [error, setError] = useState<string | null>(null)
   const [signedIn, setSignedIn] = useState(false)
 
   useEffect(() => {
@@ -45,16 +46,45 @@ export function ListenPage() {
   }, [])
 
   useEffect(() => {
+    const meta = document.getElementById("theme-color")
+    const previous = meta?.getAttribute("content")
+    meta?.setAttribute("content", "#7d7d7d")
+    return () => {
+      if (previous) meta?.setAttribute("content", previous)
+    }
+  }, [])
+
+  useEffect(() => {
     let cancelled = false
     const tick = async () => {
       try {
-        const [s, h] = await Promise.all([getStatus(), getHealthz()])
+        const [status, health] = await Promise.all([getStatus(), getHealthz()])
         if (cancelled) return
-        if (s.station) setStation(s.station)
-        setLive(h.station === "up")
-        setError(null)
-      } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : "status unavailable")
+        const station = status.station || "Radio"
+        const title = status.now_playing?.title?.trim() || ""
+        const mode =
+          health.station !== "up" ? "offline" : title ? "live" : "idle"
+        model.current = {
+          ...model.current,
+          mode,
+          title,
+          station,
+          bins: mode === "live" ? model.current.bins : null,
+        }
+        document.title = station
+        setStation(station)
+        setOnAir(health.station === "up")
+        setSpoken(announce(model.current))
+      } catch {
+        if (cancelled) return
+        model.current = {
+          ...model.current,
+          mode: "offline",
+          title: "",
+          bins: null,
+        }
+        setOnAir(false)
+        setSpoken(announce(model.current))
       }
     }
     void tick()
@@ -66,41 +96,14 @@ export function ListenPage() {
   }, [])
 
   useEffect(() => {
-    const audio = audioRef.current
-    if (!audio) return
-    const onPlay = () => {
-      setPlaying(true)
-      signals.current.playing = true
-    }
-    const onPause = () => {
-      setPlaying(false)
-      signals.current.playing = false
-      signals.current.energy = 0
-      signals.current.bins.fill(0)
-    }
-    audio.addEventListener("play", onPlay)
-    audio.addEventListener("pause", onPause)
-    return () => {
-      audio.removeEventListener("play", onPlay)
-      audio.removeEventListener("pause", onPause)
-    }
-  }, [])
-
-  useEffect(() => {
-    const audio = audioRef.current
-    if (!audio) return
-    const wasPlaying = !audio.paused
-    audio.src = streamSrc(format)
-    if (wasPlaying) void audio.play().catch(() => undefined)
-  }, [format])
-
-  useEffect(() => {
     let alive = true
-    const audio = audioRef.current
-    let graphReady = false
+    let raf = 0
+    const data = new Uint8Array(64)
+    const bins = new Float32Array(BIN_COUNT)
 
     const ensureGraph = async () => {
-      if (!playing || !audio || graphReady) return
+      const audio = audioRef.current
+      if (!audio) return
       const Ctx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
@@ -120,147 +123,109 @@ export function ListenPage() {
           sourceRef.current.connect(analyserRef.current)
           analyserRef.current.connect(ctx.destination)
         } catch {
-          if (analyserRef.current) analyserRef.current.connect(ctx.destination)
+          analyserRef.current.connect(ctx.destination)
         }
       }
-      graphReady = true
     }
 
-    const data = new Uint8Array(64)
+    const start = async () => {
+      const audio = audioRef.current
+      if (!audio || startedRef.current) return
+      startedRef.current = true
+      try {
+        await ensureGraph()
+        await audio.play()
+      } catch {
+        startedRef.current = false
+      }
+    }
+
+    const onGesture = () => {
+      void start()
+    }
+    window.addEventListener("pointerdown", onGesture)
+    window.addEventListener("keydown", onGesture)
+
     const draw = () => {
       if (!alive) return
+      const audio = audioRef.current
       const analyser = analyserRef.current
-      const bins = signals.current.bins
-      if (playing && analyser) {
+      if (audio && !audio.paused && analyser && model.current.mode === "live") {
         analyser.getByteFrequencyData(data)
-        let sum = 0
         for (let i = 0; i < BIN_COUNT; i++) {
           const idx = Math.floor((i / BIN_COUNT) * (data.length - 1))
           const v = data[idx] / 255
           bins[i] = bins[i] * 0.65 + v * 0.35
-          sum += bins[i]
         }
-        signals.current.energy = Math.min(1, sum / (BIN_COUNT * 0.45))
-        signals.current.playing = true
-      } else {
-        for (let i = 0; i < BIN_COUNT; i++) bins[i] *= 0.92
-        signals.current.energy *= 0.9
-        signals.current.playing = playing
+        model.current.bins = bins
+      } else if (model.current.bins) {
+        model.current.bins = null
       }
-      rafRef.current = requestAnimationFrame(draw)
+      raf = requestAnimationFrame(draw)
     }
-
-    void ensureGraph().finally(() => {
-      if (alive) rafRef.current = requestAnimationFrame(draw)
-    })
+    raf = requestAnimationFrame(draw)
 
     return () => {
       alive = false
-      if (rafRef.current) cancelAnimationFrame(rafRef.current)
+      if (raf) cancelAnimationFrame(raf)
+      window.removeEventListener("pointerdown", onGesture)
+      window.removeEventListener("keydown", onGesture)
     }
-  }, [playing])
-
-  async function toggle() {
-    const audio = audioRef.current
-    if (!audio) return
-    if (audio.paused) {
-      try {
-        if (audioCtxRef.current?.state === "suspended") await audioCtxRef.current.resume()
-        await audio.play()
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "playback failed")
-      }
-    } else {
-      audio.pause()
-    }
-  }
+  }, [])
 
   return (
-    <div className="listen-stage relative flex min-h-svh flex-col overflow-hidden bg-background">
-      <div className="listen-atmosphere pointer-events-none absolute inset-0" aria-hidden />
-
-      <ListenRadioScene
-        signals={signals}
-        className="pointer-events-none absolute inset-0 [&_canvas]:size-full"
-      />
-
-      <header className="relative z-10 flex items-center justify-between px-6 py-5 sm:px-10">
-        <div className="flex items-center gap-2 font-mono text-[11px] tracking-[0.16em] text-muted-foreground uppercase">
+    <div className="listen-stage relative flex h-svh flex-col overflow-hidden bg-[#7d7d7d]">
+      <header className="relative z-20 flex h-10 shrink-0 items-center justify-between gap-3 bg-[#111] px-3.5 font-mono text-[11px] tracking-[0.08em] text-[#c8c8c8] uppercase sm:px-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <strong className="truncate text-white">{station}</strong>
+          <span className="hidden text-[#c8c8c8] sm:inline">Live station</span>
           <span
             className={cn(
-              "size-1.5 rounded-full",
-              live ? "bg-success" : "bg-muted-foreground/35",
+              "rounded-full px-2.5 py-0.5",
+              onAir ? "bg-[#f2e000] text-[#111]" : "text-[#c8c8c8]",
             )}
-            aria-hidden
-          />
-          {live ? "On air" : "Offline"}
+          >
+            {onAir ? "On air" : "Offline"}
+          </span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1 normal-case tracking-normal">
           {signedIn ? (
-            <Button variant="ghost" size="sm" asChild>
+            <Button variant="ghost" size="sm" className="h-7 px-2 font-mono text-[11px] tracking-[0.08em] text-[#c8c8c8] uppercase hover:bg-white/10 hover:text-white" asChild>
               <Link to="/dashboard">Dashboard</Link>
             </Button>
           ) : (
-            <Button variant="ghost" size="sm" asChild>
+            <Button variant="ghost" size="sm" className="h-7 px-2 font-mono text-[11px] tracking-[0.08em] text-[#c8c8c8] uppercase hover:bg-white/10 hover:text-white" asChild>
               <Link to="/login">Sign in</Link>
             </Button>
           )}
           <ThemeToggle />
         </div>
       </header>
-
-      <main className="relative z-10 flex flex-1 flex-col justify-between px-6 pt-6 pb-10 sm:px-10 sm:pt-10 sm:pb-14">
-        <div className="max-w-3xl">
-          <h1 className="text-[clamp(4rem,14vw,8.5rem)] leading-[0.85] font-medium tracking-[-0.08em]">
-            {station}
-          </h1>
-          <p className="mt-5 max-w-[22ch] text-[15px] leading-relaxed text-muted-foreground sm:text-base">
-            Live stream. Press play.
-          </p>
-        </div>
-
-        <div className="flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
-          <div className="flex flex-col items-start gap-4">
-            {error ? <p className="text-sm text-destructive">{error}</p> : null}
-            <Button
-              size="lg"
-              onClick={toggle}
-              aria-pressed={playing}
-              className={cn(
-                "min-w-36",
-                playing && "shadow-[0_0_36px_color-mix(in_oklch,var(--primary)_35%,transparent)]",
-              )}
-            >
-              {playing ? <Pause className="size-4" /> : <Play className="size-4" />}
-              {playing ? "Pause" : "Tune in"}
-            </Button>
-          </div>
-
-          <div
-            className="flex flex-wrap items-center gap-x-1 gap-y-1 font-mono text-[10px] tracking-[0.14em] text-muted-foreground uppercase"
-            role="group"
-            aria-label="Stream format"
-          >
-            {FORMATS.map((f, i) => (
-              <span key={f} className="inline-flex items-center gap-1">
-                {i > 0 ? <span className="text-border" aria-hidden>/</span> : null}
-                <button
-                  type="button"
-                  onClick={() => setFormat(f)}
-                  className={cn(
-                    "px-1 py-0.5 transition-colors",
-                    format === f ? "text-foreground" : "hover:text-foreground/80",
-                  )}
-                >
-                  {f}
-                </button>
-              </span>
-            ))}
-          </div>
-        </div>
-
-        <audio ref={audioRef} src={streamSrc(format)} preload="none" crossOrigin="anonymous" />
-      </main>
+      <div className="relative min-h-0 flex-1">
+      <CRTEffect
+        fill
+        theme="custom"
+        scanlineColor="#050505"
+        scanlineOpacity={0.028}
+        scanlineThickness={1}
+        scanlineGap={4}
+        enableSweep
+        sweepStyle="soft"
+        sweepDuration={12}
+        sweepThickness={14}
+        enableCurvature
+        curvatureIntensity={0.02}
+        enableFlicker
+        flickerIntensity={0.02}
+        flickerSpeed="low"
+      >
+        <ListenTestCard model={model} />
+      </CRTEffect>
+      </div>
+      <p className="sr-only" aria-live="polite">
+        {spoken}
+      </p>
+      <audio ref={audioRef} src="/stream?format=mp3" preload="none" crossOrigin="anonymous" />
     </div>
   )
 }
